@@ -321,6 +321,16 @@ def _canon_store(v):
     return STORE_EXACT_FIXES.get(s, s)
 
 
+# Stores that must never appear in the retail data. Every line of these stores is removed automatically and listed in
+# the audit. Matching ignores case, punctuation and spaces, and also catches names that merely contain the text.
+EXCLUDED_STORES = ("ALLOCATION WAREHOUSE",)
+
+
+def _is_excluded_store(v):
+    key = re.sub(r'[^A-Z0-9]+', '', _cell_text(v).upper())
+    return any(re.sub(r'[^A-Z0-9]+', '', name.upper()) in key for name in EXCLUDED_STORES)
+
+
 def _canon_tag(v):
     s = _cell_text(v)
     return {'online': 'Online', 'offline': 'Offline'}.get(s.lower(), s or '(blank)')
@@ -500,6 +510,12 @@ def _clean_retail(path, progress):
     r['Price'] = pd.to_numeric(r['Price_raw'].astype(str).str.replace(',', '').str.strip(), errors='coerce').fillna(0.0)
 
     audit_parts = []
+    progress('Removing Allocation Warehouse store…')
+    is_excluded = r['Store_raw'].map(_is_excluded_store).to_numpy()
+    warehouse_removed = int(is_excluded.sum())
+    if warehouse_removed:
+        audit_parts.append(_audit_rows(r[is_excluded], ['Allocation Warehouse Store'] * warehouse_removed))
+        r = r[~is_excluded].copy()
     r, zz_removed, brand_masked = _mask_brands(r, have['price'])
     if len(zz_removed):
         audit_parts.append(_audit_rows(zz_removed, ['ZZ Brand Paper Bag with Zero Price'] * len(zz_removed)))
@@ -532,6 +548,7 @@ def _clean_retail(path, progress):
     known_brands = {b for b, _ in BRAND_RULES} | set(RETAIL_ONLY_BRANDS.values())
     info = {
         'rows_in': rows_in, 'rows_used': len(r),
+        'warehouse_removed': warehouse_removed,
         'zz_removed': len(zz_removed), 'interest_lines': len(interest), 'interest_unmatched': interest_unmatched,
         'brand_masked_rows': brand_masked, 'stores_masked': stores_masked,
         'unmapped_stores': sorted({s for s in r['Store'].unique() if s not in RECOGNIZED_STORES}),
@@ -574,6 +591,14 @@ def _clean_retail(path, progress):
 
 
 # ---------------------------------------------------------------- main entry
+def date_range_label(dates):
+    """'MM-DD-YYYY_MM-DD-YYYY' from the earliest and latest valid date, or None when there are no dates."""
+    ts = pd.to_datetime(pd.Series(dates), errors="coerce").dropna()
+    if ts.empty:
+        return None
+    return f"{ts.min():%m-%d-%Y}_{ts.max():%m-%d-%Y}"
+
+
 def process_meta_ads(file_path, retail_path=None, progress=None):
     progress = progress or (lambda text: None)
     if not retail_path:
@@ -622,7 +647,9 @@ def process_meta_ads(file_path, retail_path=None, progress=None):
     progress('Writing workbook…')
     out_dir = Path.home() / 'Desktop' / 'Cleaned Data'
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f'{Path(file_path).stem}_Meta_Ads_Cleaned.xlsx'
+    range_label = date_range_label(pd.concat([daily['Date'], retail_data['Date']], ignore_index=True)) \
+        or f"{datetime.date.today() - datetime.timedelta(days=1):%m-%d-%Y}"
+    out_path = out_dir / f'cleaned_meta_ads_{range_label}.xlsx'
     _write_workbook(out_path, summary, daily, removed, kept, df, retail_data, retail_audit, retail_info)
 
     removed_stats = []

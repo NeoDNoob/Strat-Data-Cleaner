@@ -72,6 +72,7 @@ STANDARD_STORE_NAMES = [
     "ALTITUDE PARK TRIANGLE",
     "ALTITUDE PIONEER",
     "ALTITUDE RPM",
+    "ALTITUDE SM NUVALI",
     "ALTITUDE TRINOMA",
     "ECOFLOW SM CITY CALAMBA",
     "ECOFLOW SM CITY CLARK",
@@ -94,6 +95,7 @@ STANDARD_STORE_NAMES = [
     "OURA SM AURA",
     "OURA SM MOA",
     "OURA SMNE",
+    "OURA SM NUVALI",
     "RAPTOR DASMA",
     "RAPTOR FESTIVAL MALL",
     "RAPTOR GATEWAY",
@@ -101,6 +103,7 @@ STANDARD_STORE_NAMES = [
     "RAPTOR GRAND CENTRAL",
     "RAPTOR SM NORTH EDSA",
     "RAPTOR UPTOWN MALL",
+    "RINGCONN SM BAGUIO",
     "UG ALABANG",
     "UG BGC",
     "UG GREENHILLS",
@@ -371,7 +374,7 @@ def create_ef_tag(desc: str) -> str:
     return EF_TAG_DEFAULT
 
 def create_i360_tag(desc: str) -> str:
-    if "BUNDLE" not in desc and "LIMITED EDITION" not in desc:
+    if "BUNDLE" not in desc and "LIMITED EDITION" not in desc and "GB" not in desc:
         return I360_TAG_DEFAULT
     if "ACE PRO 2" in desc:
         return "Ace Pro 2"
@@ -825,6 +828,33 @@ def build_interest_audit(interest_rows, sums_before, sums_after, price_col,
 # MAIN PROCESSING FUNCTION
 # =========================================================
 
+# =========================================================
+# EXCLUDED STORES
+# =========================================================
+
+# Stores that must never appear in the cleaned output. Every row of these stores is removed automatically and
+# listed in the "Removal Audit Log" sheet. Matching ignores case, punctuation and spaces, and also catches names
+# that merely contain the text (e.g. "ALLOCATION WAREHOUSE - MAIN"). Add more names here to exclude more stores.
+EXCLUDED_STORES = ("ALLOCATION WAREHOUSE",)
+
+
+def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """Removes every row whose STORE_NAME is an excluded store (see EXCLUDED_STORES) and logs those rows."""
+    if "STORE_NAME" not in df.columns:
+        return df
+    excluded_keys = [re.sub(r"[^A-Z0-9]+", "", name.upper()) for name in EXCLUDED_STORES]
+    keys = df["STORE_NAME"].map(lambda v: re.sub(r"[^A-Z0-9]+", "", v.upper()) if isinstance(v, str) else "")
+    mask = keys.map(lambda k: any(x in k for x in excluded_keys))
+    if not mask.any():
+        return df
+    removed_df = df[mask].copy()
+    if "RCPT_DATE" in removed_df.columns:
+        removed_df["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in removed_df["RCPT_DATE"]], errors="coerce")
+    removed_df["REMOVAL_REASON"] = "Allocation Warehouse Store"
+    audit_log.append(removed_df)
+    return df[~mask].copy().reset_index(drop=True)
+
+
 def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_rows_merged):
     """Small summary dict returned to the app so it can show what the run actually did."""
     removed, pairs, interest_unapplied, interest_mismatch = [], 0, 0, 0
@@ -849,6 +879,14 @@ def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_row
         "unmapped_stores": list(unmapped_stores),
         "interest_unapplied": interest_unapplied, "interest_mismatch": interest_mismatch,
     }
+
+
+def date_range_label(dates):
+    """'MM-DD-YYYY_MM-DD-YYYY' from the earliest and latest valid date, or None when there are no dates."""
+    ts = pd.to_datetime(pd.Series(dates), errors="coerce").dropna()
+    if ts.empty:
+        return None
+    return f"{ts.min():%m-%d-%Y}_{ts.max():%m-%d-%Y}"
 
 
 def process_cadence(input_file_path, progress=None):
@@ -898,6 +936,10 @@ def process_cadence(input_file_path, progress=None):
     # Receipt dates: calendar date only (no time-of-day), so day-level grouping and pair matching are exact
     if "RCPT_DATE" in df.columns:
         df["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in df["RCPT_DATE"]], errors="coerce")
+
+    say("Removing Allocation Warehouse store…")
+    # Allocation Warehouse is not a real store: its rows are removed up front (and logged in the audit sheet)
+    df = remove_excluded_stores(df, audit_log)
 
     say("Standardizing customers and brands…")
     # Run preprocessing steps
@@ -982,7 +1024,8 @@ def process_cadence(input_file_path, progress=None):
     audit_df = None
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     yesterday_date = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    base_filename = f"cleaned_cadence_{yesterday_date}"
+    range_label = date_range_label(df["RCPT_DATE"]) if "RCPT_DATE" in df.columns else None
+    base_filename = f"cleaned_cadence_{range_label or yesterday_date}"
     output_file = OUTPUT_DIR / f"{base_filename}.xlsx"
 
     counter = 1
