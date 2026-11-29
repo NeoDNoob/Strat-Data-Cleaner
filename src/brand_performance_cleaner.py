@@ -703,6 +703,33 @@ def build_interest_audit(interest_rows, sums_before, sums_after, price_col,
 # MAIN PROCESSING FUNCTION
 # =========================================================
 
+# =========================================================
+# EXCLUDED STORES
+# =========================================================
+
+# Stores that must never appear in the cleaned output. Every row of these stores is removed automatically and
+# listed in the "Removal Audit Log" sheet. Matching ignores case, punctuation and spaces, and also catches names
+# that merely contain the text (e.g. "ALLOCATION WAREHOUSE - MAIN"). Add more names here to exclude more stores.
+EXCLUDED_STORES = ("ALLOCATION WAREHOUSE",)
+
+
+def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """Removes every row whose STORE_NAME is an excluded store (see EXCLUDED_STORES) and logs those rows."""
+    if "STORE_NAME" not in df.columns:
+        return df
+    excluded_keys = [re.sub(r"[^A-Z0-9]+", "", name.upper()) for name in EXCLUDED_STORES]
+    keys = df["STORE_NAME"].map(lambda v: re.sub(r"[^A-Z0-9]+", "", v.upper()) if isinstance(v, str) else "")
+    mask = keys.map(lambda k: any(x in k for x in excluded_keys))
+    if not mask.any():
+        return df
+    removed_df = df[mask].copy()
+    if "RCPT_DATE" in removed_df.columns:
+        removed_df["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in removed_df["RCPT_DATE"]], errors="coerce")
+    removed_df["REMOVAL_REASON"] = "Allocation Warehouse Store"
+    audit_log.append(removed_df)
+    return df[~mask].copy().reset_index(drop=True)
+
+
 def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_rows_merged):
     """Small summary dict returned to the app so it can show what the run actually did."""
     removed, pairs, interest_unapplied, interest_mismatch = [], 0, 0, 0
@@ -727,6 +754,14 @@ def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_row
         "unmapped_stores": list(unmapped_stores),
         "interest_unapplied": interest_unapplied, "interest_mismatch": interest_mismatch,
     }
+
+
+def date_range_label(dates):
+    """'MM-DD-YYYY_MM-DD-YYYY' from the earliest and latest valid date, or None when there are no dates."""
+    ts = pd.to_datetime(pd.Series(dates), errors="coerce").dropna()
+    if ts.empty:
+        return None
+    return f"{ts.min():%m-%d-%Y}_{ts.max():%m-%d-%Y}"
 
 
 def process_brand_performance(input_file_path, progress=None):
@@ -774,6 +809,10 @@ def process_brand_performance(input_file_path, progress=None):
     # Receipt dates: calendar date only (no time-of-day), so day-level grouping and pair matching are exact
     if "RCPT_DATE" in df.columns:
         df["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in df["RCPT_DATE"]], errors="coerce")
+
+    say("Removing Allocation Warehouse store…")
+    # Allocation Warehouse is not a real store: its rows are removed up front (and logged in the audit sheet)
+    df = remove_excluded_stores(df, audit_log)
 
     say("Standardizing customers and brands…")
     # Run preprocessing steps
@@ -852,7 +891,8 @@ def process_brand_performance(input_file_path, progress=None):
     audit_df = None
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     yesterday_date = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    base_filename = f"cleaned_brand_performance_{yesterday_date}"
+    range_label = date_range_label(df["RCPT_DATE"]) if "RCPT_DATE" in df.columns else None
+    base_filename = f"cleaned_brand_performance_{range_label or yesterday_date}"
     output_file = OUTPUT_DIR / f"{base_filename}.xlsx"
 
     counter = 1

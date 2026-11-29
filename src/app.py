@@ -152,7 +152,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.14.22"
+APP_VERSION = "v3.15.23"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -2110,6 +2110,8 @@ def log_run_summary(stats):
         if retail.get("interest_lines") or retail.get("zz_removed"):
             log_message(f"   Interest lines set aside: {retail.get('interest_lines', 0):,}  ·  "
                         f"ZZ paper-bag lines removed: {retail.get('zz_removed', 0):,}  (see Audit)")
+        if retail.get("warehouse_removed"):
+            log_message(f"   Allocation Warehouse lines removed: {retail['warehouse_removed']:,}  (see Audit)")
         if retail.get("stores_masked"):
             masks = retail["stores_masked"]
             more = f" … (+{len(masks) - 6} more)" if len(masks) > 6 else ""
