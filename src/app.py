@@ -32,7 +32,7 @@ except ImportError:
     winsound = None
 
 if TYPE_CHECKING:  # never runs; lets PyInstaller discover the cleaner modules that the worker imports by name
-    import cadence_cleaner, brand_performance_cleaner, existing_db_cleaner, current_sales_cleaner, database_cleaner, meta_ads_cleaner  # noqa: F401
+    import cadence_cleaner, brand_performance_cleaner, existing_db_cleaner, brand_model_cleaner, database_cleaner, meta_ads_cleaner  # noqa: F401
 
 # --- Fix Taskbar Icon Grouping on Windows ---
 try:
@@ -90,9 +90,9 @@ BRAND_ACCENT = "#A78BFA"
 EXISTING_DB_COLOR = "#3B2B24"
 EXISTING_DB_HOVER = "#52392D"
 EXISTING_DB_ACCENT = "#F59E0B"
-CURRENT_SALES_COLOR = "#3A2030"
-CURRENT_SALES_HOVER = "#4F2B42"
-CURRENT_SALES_ACCENT = "#F472B6"
+BRAND_MODEL_COLOR = "#3A2030"
+BRAND_MODEL_HOVER = "#4F2B42"
+BRAND_MODEL_ACCENT = "#F472B6"
 META_ADS_COLOR = "#12303F"
 META_ADS_HOVER = "#1A435A"
 META_ADS_ACCENT = "#38BDF8"
@@ -152,7 +152,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.15.23"
+APP_VERSION = "v3.16.23"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1769,16 +1769,22 @@ def poll_worker(button, base_text, default_color, hover_color):
 
 
 _unlock_jobs = []
+_PENDING_CHECK = object()   # app.file_modules while the loaded file's columns are still being read
 
 
 def _cleaner_available(c):
-    """One file loaded -> the single-file cleaners. Two files loaded and recognised as Meta Ads + retail -> only the
-    Meta Ads Cleaner."""
+    """One file loaded -> only the single-file cleaners whose required columns that file has. Two files loaded and
+    recognised as Meta Ads + retail -> only the Meta Ads Cleaner."""
     has_first = bool(getattr(app, "selected_path", None))
     has_second = bool(getattr(app, "retail_path", None))
     if c.get("two_file"):
         return has_first and has_second and bool(getattr(app, "pair_ok", False))
-    return has_first and not has_second
+    if not has_first or has_second:
+        return False
+    modules = getattr(app, "file_modules", None)
+    if modules is _PENDING_CHECK:
+        return False
+    return modules is None or c["module"] in modules      # None = columns could not be read: do not restrict
 
 
 def _enable_cleaner(b, c, pulse=False):
@@ -2378,6 +2384,21 @@ def _count_rows(path):
 _META_HEADER = {"date", "campaign name", "ad set name", "cost"}
 _RETAIL_HEADER = {"store_name", "rcpt_date", "receipt_no", "brand", "tag"}
 
+# Columns each single-file cleaner cannot run without (kept in sync with REQUIRED_COLUMNS in the cleaner modules).
+# A cleaner's button is enabled only when the loaded file has a header row containing all of them.
+_CLEANER_HEADERS = {
+    "cadence_cleaner": {"STORE_NAME", "BRAND", "EXT_PRICE_W_TAX", "RECEIPT_NO", "CUSTOMER_NAME"},
+    "brand_performance_cleaner": {"STORE_NAME", "BRAND", "EXT_PRICE_W_TAX", "RECEIPT_NO", "CUSTOMER_NAME"},
+    "database_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX"},
+    "brand_model_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX", "BRAND", "LONG_DESCRIPTION"},
+    "existing_db_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "SALE_AMOUNT"},   # a file the Database Cleaner made
+}
+_SNIFF_ROWS = 100          # how far down the cleaners themselves look for the header row
+
+
+def _norm_header(v):
+    return re.sub(r"[\s_]+", "_", str(v).strip()).strip("_").upper()
+
 
 def _kind_of_rows(rows):
     for row in rows:
@@ -2389,28 +2410,44 @@ def _kind_of_rows(rows):
     return None
 
 
-def _sniff_kind(path):
-    """'meta', 'retail', 'other' (readable, neither) or 'unreadable', from the first rows only. Runs in a thread."""
+def _modules_of_rows(rows):
+    """The single-file cleaners whose required columns all appear together in one of the rows."""
+    found = set()
+    for row in rows:
+        cells = {_norm_header(v) for v in row if v is not None and str(v).strip()}
+        found |= {m for m, need in _CLEANER_HEADERS.items() if need <= cells}
+    return found
+
+
+def _sniff_file(path):
+    """(kind, modules) from the first rows only. kind: 'meta', 'retail', 'other' (readable, neither) or 'unreadable'.
+    modules: the single-file cleaners this file's columns fit, or None when the columns cannot be checked.
+    Runs in a thread."""
     ext = Path(path).suffix.lower()
     try:
         if ext in (".csv", ".txt"):
             with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-                rows = [re.split(r"[,\t;|]", f.readline().replace('"', "")) for _ in range(15)]
-            return _kind_of_rows(rows) or "other"
+                rows = [re.split(r"[,\t;|]", f.readline().replace('"', "")) for _ in range(_SNIFF_ROWS)]
+            return (_kind_of_rows(rows[:15]) or "other"), _modules_of_rows(rows)
         if ext in (".xlsx", ".xlsm"):
             import openpyxl
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
+                kind, modules = None, set()
                 for ws in wb.worksheets:
-                    kind = _kind_of_rows(ws.iter_rows(min_row=1, max_row=15, values_only=True))
-                    if kind:
-                        return kind
+                    rows = list(ws.iter_rows(min_row=1, max_row=_SNIFF_ROWS, values_only=True))
+                    kind = kind or _kind_of_rows(rows[:15])
+                    modules |= _modules_of_rows(rows)
+                return (kind or "other"), modules
             finally:
                 wb.close()
-            return "other"
     except Exception:
-        return "unreadable"
-    return "unreadable"          # legacy .xls and anything else: columns cannot be checked here
+        return "unreadable", None
+    return "unreadable", None          # legacy .xls and anything else: columns cannot be checked here
+
+
+def _sniff_kind(path):
+    return _sniff_file(path)[0]
 
 
 def _pair_assignment(paths, kinds):
@@ -2512,34 +2549,57 @@ def _start_file_check(paths):
     """Recognises the loaded file(s) by their columns, off the UI thread, then applies the result."""
     token = object()
     app._check_token = token
-    box = {"kinds": None}
+    box = {"res": None}
 
     def work():
         try:
-            box["kinds"] = [_sniff_kind(p) for p in paths]
+            box["res"] = [_sniff_file(p) for p in paths]
         except Exception:
-            box["kinds"] = ["unreadable"] * len(paths)
+            box["res"] = [("unreadable", None)] * len(paths)
 
     threading.Thread(target=work, daemon=True).start()
 
     def poll():
         if getattr(app, "_check_token", None) is not token:
             return
-        if box["kinds"] is None:
+        if box["res"] is None:
             app.after(100, poll)
             return
-        _apply_file_check(paths, box["kinds"])
+        _apply_file_check(paths, [r[0] for r in box["res"]], [r[1] for r in box["res"]])
 
     app.after(100, poll)
 
 
-def _apply_file_check(paths, kinds):
+def _apply_file_check(paths, kinds, modules=None):
     if len(paths) == 1:
-        if kinds[0] == "meta":    # a heads-up only: the single-file cleaners stay available
+        if getattr(app, "selected_path", None) != paths[0]:
+            return                                    # the file was cleared or replaced while it was being checked
+        mods = modules[0] if modules else None
+        app.file_modules = mods
+        singles = [c for c in CLEANERS if not c.get("two_file")]
+        if kinds[0] == "meta":
             msg = (f"“{Path(paths[0]).name}” looks like a Meta Ads export. The Meta Ads Cleaner needs two files: "
                    "Browse again and Ctrl+click the Meta Ads export together with a retail sales file.")
             log_message(f"Warning: {msg}")
             set_banner("This looks like a Meta Ads export — select it together with a retail sales file.", WARNING_COLOR)
+        elif mods is None:
+            log_message("The file's columns could not be checked here, so every single-file cleaner is left available.")
+            set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
+        elif not mods:
+            log_message(f"Warning: no cleaner recognises the columns of “{Path(paths[0]).name}”. Each cleaner needs:")
+            for c in singles:
+                log_message(f"   {c['label']}: {', '.join(sorted(_CLEANER_HEADERS[c['module']]))}")
+            set_banner("No cleaner matches this file's columns — see the Activity Log.", WARNING_COLOR)
+        else:
+            names = [c["label"] for c in singles if c["module"] in mods]
+            if len(names) < len(singles):
+                log_message("Columns recognised. Available cleaners: " + ", ".join(names))
+                set_banner("File ready — only the cleaners that fit its columns are enabled.", MUTED_TEXT)
+            else:
+                set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
+        set_cleaners_enabled(True, stagger=True)
+        refresh_steps()
+        schedule_layout()
         return
     meta, retail, problem = _pair_assignment(paths, kinds)
     if problem:
@@ -2566,6 +2626,7 @@ def process_selected_file(filenames):
     app.selected_path = paths[0]
     app.retail_path = paths[1] if len(paths) == 2 else None
     app.pair_ok, app.pair_msg = False, None
+    app.file_modules = _PENDING_CHECK
     short = Path(paths[0]).name
     _show_files(paths, tag="checking the two files…" if len(paths) == 2 else None, count=len(paths) == 1)
     _refresh_upload_border()
@@ -2575,7 +2636,7 @@ def process_selected_file(filenames):
     _reset_cancel_slot()
     preview_btn.grid(row=0, column=2, sticky="e")
 
-    set_cleaners_enabled(True, stagger=True)   # one file: the single-file cleaners; two files: locked until checked
+    set_cleaners_enabled(True, stagger=True)   # locked until the file's columns have been read
 
     CONFIG["last_dir"] = str(Path(paths[0]).parent)
     save_config(CONFIG)
@@ -2583,7 +2644,7 @@ def process_selected_file(filenames):
     set_progress("idle")
     set_title(None)
     if len(paths) == 1:
-        set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
+        set_banner("Checking the file's columns…", MUTED_TEXT)
         log_message(f"Retail file loaded: {short}")
     else:
         set_banner("Checking the two files…", MUTED_TEXT)
@@ -2620,6 +2681,7 @@ def clear_file():
     app.retail_path = None
     app.pair_ok, app.pair_msg = False, None
     app.file_tag, app.file_warn = None, False
+    app.file_modules = None
     app._check_token = None
     app._info_token = None
     app.run_done = False
@@ -3281,7 +3343,15 @@ def _explain_unavailable(c):
     elif c.get("two_file"):
         msg = getattr(app, "pair_msg", None) or "The two files are still being checked. Try again in a moment."
     else:
-        msg = f"The {label} takes one file, but two are loaded. Browse again and pick a single file."
+        mods = getattr(app, "file_modules", None)
+        if second:
+            msg = f"The {label} takes one file, but two are loaded. Browse again and pick a single file."
+        elif mods is _PENDING_CHECK:
+            msg = "The file's columns are still being checked. Try again in a moment."
+        else:
+            fits = [x["label"] for x in CLEANERS if not x.get("two_file") and mods and x["module"] in mods]
+            msg = (f"The {label} can't clean this file: its columns don't match what that cleaner needs."
+                   + (f" This file fits: {', '.join(fits)}." if fits else ""))
     log_message(f"Warning: {msg}")
     set_banner(msg, WARNING_COLOR)
 
@@ -3327,6 +3397,13 @@ class LoadingSplash(tk.Toplevel):
     def __init__(self, master, center=None):
         super().__init__(master)
         self.withdraw()
+        try:
+            self._build(master, center)
+        except Exception:
+            self.close()     # a half-built splash must not survive as a stray always-on-top window
+            raise
+
+    def _build(self, master, center):
         self.overrideredirect(True)
         self.configure(bg=BORDER_COLOR)  # shows through the 1 px canvas padding as a border
         try:
@@ -3383,6 +3460,10 @@ class LoadingSplash(tk.Toplevel):
             pass
 
     def close(self):
+        try:
+            self.attributes("-topmost", False)
+        except Exception:
+            pass
         try:
             self.destroy()
         except Exception:
@@ -3449,6 +3530,7 @@ if __name__ == "__main__":
     app.retail_path = None     # second file (retail sales) of a Meta Ads pair
     app.pair_ok = False        # True once the two files are recognised as Meta Ads + retail
     app.pair_msg = None        # what is wrong with the pair, when it is not usable
+    app.file_modules = None    # single-file cleaners the loaded file's columns fit (None = unknown / not checked)
     app.file_tag = None
     app.file_warn = False
     app.current_extra = None
@@ -3586,11 +3668,11 @@ if __name__ == "__main__":
                                            border_color=BRAND_ACCENT, state="disabled", **button_style)
     existing_db_btn = GradientButton(btn_frame, text="Existing DB Cleaner", fg_color=EXISTING_DB_COLOR, hover_color=EXISTING_DB_HOVER,
                                      border_color=EXISTING_DB_ACCENT, state="disabled", **button_style)
-    current_sales_btn = GradientButton(btn_frame, text="Current/Daily Sales Cleaner", fg_color=CURRENT_SALES_COLOR, hover_color=CURRENT_SALES_HOVER,
-                                       border_color=CURRENT_SALES_ACCENT, state="disabled", **button_style)
+    brand_model_btn = GradientButton(btn_frame, text="Brand-Model Cleaner", fg_color=BRAND_MODEL_COLOR, hover_color=BRAND_MODEL_HOVER,
+                                       border_color=BRAND_MODEL_ACCENT, state="disabled", **button_style)
     meta_ads_btn = GradientButton(btn_frame, text="Meta Ads Cleaner", fg_color=META_ADS_COLOR, hover_color=META_ADS_HOVER,
                                   border_color=META_ADS_ACCENT, state="disabled", **button_style)
-    cleaner_buttons = [cadence_btn, database_btn, brand_performance_btn, existing_db_btn, current_sales_btn, meta_ads_btn]
+    cleaner_buttons = [cadence_btn, database_btn, brand_performance_btn, existing_db_btn, brand_model_btn, meta_ads_btn]
 
     # The module/function pairs are imported by name inside the worker process.
     CLEANERS = [
@@ -3602,8 +3684,8 @@ if __name__ == "__main__":
          "accent": BRAND_ACCENT, "module": "brand_performance_cleaner", "func": "process_brand_performance", "desc": "Brand performance report. Adds CHANNEL_SEGMENT, TRACKED_BRAND and QUARTER, and removes store-days with a negative total."},
         {"btn": existing_db_btn, "label": "Existing DB Cleaner", "color": EXISTING_DB_COLOR, "hover": EXISTING_DB_HOVER,
          "accent": EXISTING_DB_ACCENT, "module": "existing_db_cleaner", "func": "process_existing_database", "desc": "Re-cleans a database file you already cleaned (reads its DatabaseCleanTable): refreshes month/week/quarter, offsets returns, rolls up interest and accessories."},
-        {"btn": current_sales_btn, "label": "Current/Daily Sales Cleaner", "color": CURRENT_SALES_COLOR, "hover": CURRENT_SALES_HOVER,
-         "accent": CURRENT_SALES_ACCENT, "module": "current_sales_cleaner", "func": "process_current_sales", "desc": "Current/daily sales export with all-caps store names (e.g. ALTITUDE ALABANG TOWN CENTER). Same cleaning as the Database Cleaner."},
+        {"btn": brand_model_btn, "label": "Brand-Model Cleaner", "color": BRAND_MODEL_COLOR, "hover": BRAND_MODEL_HOVER,
+         "accent": BRAND_MODEL_ACCENT, "module": "brand_model_cleaner", "func": "process_brand_model", "desc": "Sales export with a MODEL column. Trimmed output (CHANNEL, STORE_NAME, dates, BRAND, MODEL, LONG_DESCRIPTION, SOLD_QTY, EXT_PRICE_W_TAX...) with all-caps store names, masked brands, interest and returns offset, and an audit."},
         {"btn": meta_ads_btn, "label": "Meta Ads Cleaner", "color": META_ADS_COLOR, "hover": META_ADS_HOVER,
          "accent": META_ADS_ACCENT, "module": "meta_ads_cleaner", "func": "process_meta_ads", "two_file": True, "desc": "Needs TWO files: Ctrl+click the Meta Ads (Supermetrics) export and a retail sales file in the browse window. Output: Meta Cleaned Data, Retail Data (with distinct online transactions), Reconciliation and Audit sheets."},
     ]
@@ -4124,6 +4206,15 @@ if __name__ == "__main__":
     # ======================================================================
     # Start
     # ======================================================================
+    def _clear_topmost():
+        """The app must behave like any normal window (other windows can cover it). Tk only re-applies the
+        always-on-top flag when its value changes, so it is switched on and off to force the OS to drop it."""
+        try:
+            app.attributes("-topmost", True)
+            app.attributes("-topmost", False)
+        except Exception:
+            pass
+
     def _reveal_app():
         """Handover: the finished, fully laid-out window fades in while the loading screen fades out.
         Set FADE_IN_MS = 0 for an instant swap (a fade re-composites the window on every frame, which can
@@ -4140,7 +4231,9 @@ if __name__ == "__main__":
                 pass
             if splash is not None:
                 splash.close()
+            _clear_topmost()
             app.after(400, lambda: _motion.update(on=True))   # state changes animate from here on
+            app.after(600, _clear_topmost)                    # once more after Windows has settled the z-order
 
         if FADE_IN_MS <= 0:
             _finish()
