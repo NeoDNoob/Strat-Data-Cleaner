@@ -389,6 +389,8 @@ def create_i360_tag(desc: str) -> str:
         return "X5"
     elif "X6" in desc:
         return "X6"
+    elif "X4 Air" in desc:
+        return "X4 Air"
     return I360_TAG_DEFAULT
 
 def create_oura_tag(desc: str) -> str:

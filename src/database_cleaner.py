@@ -123,6 +123,7 @@ CHANNEL_PREFIXES = {
     "Raptor": "Raptor",
     "Urban Gadgets": "Urban Gadgets",
     "Zenith": "Zenith",
+    "Ringconn": "Ringconn",
 }
 
 MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
