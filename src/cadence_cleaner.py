@@ -84,6 +84,7 @@ STANDARD_STORE_NAMES = [
     "ECOFLOW SM MARILAO",
     "ECOFLOW SM MEGAMALL",
     "ECOFLOW SM NORTH EDSA",
+    "ECOFLOW SM BAGUIO",
     "ECOFLOW SM NUVALI",
     "ECOFLOW SM PAMPANGA",
     "INSTA360 FESTIVAL MALL",
@@ -140,7 +141,7 @@ BRAND_RULES = {
     "ALTITUDE PIONEER": ["DJI", "INSTA360", "ECOFLOW", "RAPTOR", "YABER", "ENABOT"],
     "ZENITH": ["RINGCONN","OURA","BOOX","COROS","PLAUDAI","GARMIN","SHOKZ","LOOP","POLAR","RAYNEO","EARQUIS"],
     "ALTITUDE": ["ECOFLOW", "INSTA360", "DJI","RINGCONN", "OURA", "BOOX", "COROS","PLAUDAI", "RAPTOR","SHOKZ","YABER","FUJIFILM", "RAYNEO","ENABOT","POLAR","GARMIN","OCCULI","EARQUIS","VULCROX","SONY"],
-    "UG": ["ECOFLOW", "INSTA360", "DJI", "RINGCONN","ANKER","OURA","SHOKZ","YABER","GARMIN","PLAUDAI","RAYNEO","BOOX","COROS","POLAR","RAPTOR","OCCULLI","EARQUIS","SONY"],
+    "UG": ["ECOFLOW", "INSTA360", "DJI", "RINGCONN","ANKER","OURA","SHOKZ","YABER","GARMIN","PLAUDAI","RAYNEO","BOOX","COROS","POLAR","RAPTOR","OCCULLI","EARQUIS","VULCROX","SONY"],
 }
 
 # =========================================================
@@ -388,6 +389,8 @@ def create_i360_tag(desc: str) -> str:
         return "X5"
     elif "X6" in desc:
         return "X6"
+    elif "X4 Air" in desc:
+        return "X4 Air"
     return I360_TAG_DEFAULT
 
 def create_oura_tag(desc: str) -> str:

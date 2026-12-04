@@ -1174,6 +1174,7 @@ RE_UNIT_NAMED_LINE_ACCESSORY = re.compile(
 EF_TAG_DEFAULT = "EF Others"
 I360_TAG_DEFAULT = "I360 Others"
 RAPTOR_TAG_DEFAULT = "RAPTOR OTHERS"
+RINGCONN_TAG_DEFAULT = "RINGCONN OTHERS"
 OURA_TAG_DEFAULT = "OURA OTHERS"
 
 # An Insta360 line is tagged to a camera only when its description marks it as a bundle / edition / memory size.
@@ -1215,6 +1216,16 @@ def create_ef_tag(desc: str) -> str:
         return "River Series"
     return EF_TAG_DEFAULT
 
+def create_ringconn_tag(desc: str) -> str:
+    if any(k in desc for k in ["CHARGER", "PROTECTOR", "SIZING KIT", "SIZING", "ACCESSORY", "ACCESSORIES"]):
+        return "RINGCONN ACCESSORIES"
+    elif any(k in desc for k in ["GEN 2 AIR", "GEN2AIR"]):
+        return "RINGCONN RING 1"
+    elif any(k in desc for k in ["GEN 2", "GEN2"]):
+        return "RINGCONN RING 2"
+    elif any(k in desc for k in ["GEN 3", "GEN3"]):
+        return "RINGCONN RING 3"
+    return RINGCONN_TAG_DEFAULT
 
 def create_i360_tag(desc: str) -> str:
     if not any(t in desc for t in I360_BUNDLE_TERMS):
@@ -1231,6 +1242,8 @@ def create_i360_tag(desc: str) -> str:
         return "X5"
     elif "X6" in desc:
         return "X6"
+    elif "X4 AIR" in desc:
+        return "X4 Air"
     return I360_TAG_DEFAULT
 
 
@@ -1245,7 +1258,7 @@ def create_oura_tag(desc: str) -> str:
 
 
 def resolve_product_tag(brand: Any, long_description: Any) -> Optional[str]:
-    """The Cadence PRODUCT_TAG for one line (from BRAND + LONG_DESCRIPTION); None for a brand Cadence does not tag."""
+    """The Cadence PRODUCT_TAG for one line (from BRAND + LONG_DESCRIPTION); None for a brand that is not tagged."""
     brand_up = " ".join(str(brand or "").split()).upper()
     desc_up = " ".join(str(long_description or "").split()).upper()
     if brand_up == "RAPTOR":
@@ -1256,6 +1269,8 @@ def resolve_product_tag(brand: Any, long_description: Any) -> Optional[str]:
         return create_i360_tag(desc_up)
     if brand_up == "OURA":
         return create_oura_tag(desc_up)
+    if brand_up == "RINGCONN":
+        return create_ringconn_tag(desc_up)
     return None
 
 
@@ -1272,6 +1287,10 @@ def _named_product_line(brand_up: str, desc_up: str) -> Optional[str]:
         if tag == "OURA ACCESSORIES":
             return "OURA ACCESSORIES"
         return "OURA RING" if tag in ("OURA RING 4", "OURA RING 5") else None
+    if brand_up == "RINGCONN":
+        if tag == "RINGCONN ACCESSORIES":
+            return "RINGCONN ACCESSORIES"
+        return "RINGCONN RING" if tag in ("RINGCONN RING 1", "RINGCONN RING 2", "RINGCONN RING 3") else None
     return None
 
 
@@ -1290,7 +1309,7 @@ def classify_unit_type(brand: Any, long_description: Any) -> str:
         return UNIT_NA
 
     line = _named_product_line(brand_up, desc_up)
-    if line == "OURA ACCESSORIES":
+    if line in ("OURA ACCESSORIES", "RINGCONN ACCESSORIES"):
         return UNIT_ACCESSORY
     if line == "SOLAR PANEL":      # a panel is an Accessory, unless it is sold inside a power-station bundle
         return UNIT_MAIN if re.search(r"DELTA|RIVER|BUNDLE", desc_up) else UNIT_ACCESSORY
