@@ -6,6 +6,7 @@ import openpyxl
 import numpy as np
 import re
 import difflib
+import math
 from itertools import combinations
 from typing import Any, Optional
 from openpyxl.worksheet.table import Table, TableStyleInfo
@@ -280,61 +281,137 @@ def dates_for_excel(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 def fuzzy_normalize_customers(df: pd.DataFrame, customer_col="CUSTOMER_NAME", threshold=0.85) -> pd.DataFrame:
-    """Standardizes customer names with minor typos using fuzzy matching."""
+    """
+    Standardizes customer names with minor typos using fuzzy matching (same result as the other cleaners).
+    A name is mapped to the first-seen similar name (difflib ratio >= threshold); the highest ratio wins, ties go to
+    the later name in sort order, exactly like difflib.get_close_matches. To make that fast, the candidates are
+    first narrowed with difflib's own cheap upper bound (shared-character count), computed for all candidates at
+    once with numpy, so the slow ratio() only runs on the few names that can still qualify.
+    """
     if customer_col not in df.columns:
         return df
-    
+
     df[customer_col] = df[customer_col].fillna("").astype(str).str.strip().str.upper()
-    unique_names = [name for name in df[customer_col].unique() if name and name != "NAN" and name != ""]
-    
-    name_mapping = {}
-    canonical_list = []
-    
+    unique_names = [name for name in df[customer_col].unique() if name and name != "NAN"]
+
+    alphabet = {ch: i for i, ch in enumerate(sorted({ch for name in unique_names for ch in name}))}
+    width = max(len(alphabet), 1)
+
+    def count_vector(name: str) -> np.ndarray:
+        vec = np.zeros(width, dtype=np.uint16)
+        for ch in name:
+            vec[alphabet[ch]] += 1
+        return vec
+
+    name_mapping: dict = {}
+    # per length: kept names + their character-count matrix
+    kept_names: dict = {}
+    kept_counts: dict = {}
+    matcher = difflib.SequenceMatcher()
+
     for name in unique_names:
-        if not canonical_list:
-            canonical_list.append(name)
-            name_mapping[name] = name
-            continue
-            
-        matches = difflib.get_close_matches(name, canonical_list, n=1, cutoff=threshold)
-        if matches:
-            name_mapping[name] = matches[0]
+        la = len(name)
+        low = max(1, int(math.floor(la * threshold / (2 - threshold))) - 1)
+        high = int(math.ceil(la * (2 - threshold) / threshold)) + 1
+        vec = count_vector(name)
+        best = None            # (ratio, candidate) - same tie rule as get_close_matches (max of (ratio, string))
+        matcher.set_seq2(name)
+        for n in range(low, high + 1):
+            names_n = kept_names.get(n)
+            if not names_n:
+                continue
+            mat = kept_counts[n]
+            shared = np.minimum(mat, vec).sum(axis=1, dtype=np.int32)
+            # difflib quick_ratio upper bound: 2 * shared / (len(a) + len(b)) must reach the cutoff
+            possible = np.flatnonzero(2.0 * shared >= threshold * (n + la))
+            for j in possible:
+                cand = names_n[j]
+                matcher.set_seq1(cand)
+                if matcher.real_quick_ratio() >= threshold and matcher.quick_ratio() >= threshold:
+                    r = matcher.ratio()
+                    if r >= threshold and (best is None or (r, cand) > best):
+                        best = (r, cand)
+        if best is not None:
+            name_mapping[name] = best[1]
         else:
-            canonical_list.append(name)
+            kept_names.setdefault(la, []).append(name)
+            prev = kept_counts.get(la)
+            kept_counts[la] = vec[None, :] if prev is None else np.vstack([prev, vec])
             name_mapping[name] = name
-            
+
     df[customer_col] = df[customer_col].map(lambda x: name_mapping.get(x, x))
     return df
 
 def roll_up_accessories(df: pd.DataFrame, price_col="EXT_PRICE_W_TAX") -> pd.DataFrame:
-    """Rolls up adapter, socket, or accessory values into the main high-value unit for the customer."""
+    """Rolls up adapter, socket, or accessory values into the main high-value unit for the customer (vectorized)."""
     if "CUSTOMER_NAME" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
         return df
-        
+
     desc_clean = df["LONG_DESCRIPTION"].fillna("").astype(str).str.upper()
-    
     is_accessory = desc_clean.str.contains("ADAPTER|ADAPTOR|ACCESSORY|CABLES|CABLE|POUCH|CHARGER|SOCKET", regex=True, na=False)
     if not is_accessory.any():
         return df
-        
+
     accessories_df = df[is_accessory]
     main_df = df[~is_accessory].copy()
-    
-    rows_to_drop = []
-    for idx, acc_row in accessories_df.iterrows():
-        cust = acc_row["CUSTOMER_NAME"]
-        acc_val = acc_row.get(price_col, 0)
-        
-        if not cust or cust == "NAN" or cust == "" or pd.isna(acc_val) or acc_val < 0:
+    use_brand = False   # this cleaner rolls into the highest-priced item of the customer, any brand
+
+    # --- accessories that may be rolled up
+    acc_cust = accessories_df["CUSTOMER_NAME"].tolist()
+    acc_val = accessories_df[price_col] if price_col in accessories_df.columns else pd.Series(0, index=accessories_df.index)
+    acc_val_list = acc_val.tolist()
+    acc_brand = (
+        [str(b or "").upper() for b in accessories_df["BRAND"].tolist()] if "BRAND" in accessories_df.columns
+        else [""] * len(accessories_df)
+    )
+    eligible = []
+    for pos_i, (cust, val) in enumerate(zip(acc_cust, acc_val_list)):
+        if not cust or cust == "NAN" or pd.isna(val) or val < 0:
             continue
-            
-        cust_mask = (main_df["CUSTOMER_NAME"] == cust) & (main_df[price_col] > 0)
-        if cust_mask.any():
-            target_idx = main_df.loc[cust_mask, price_col].idxmax()
-            main_df.loc[target_idx, price_col] += acc_val
-            rows_to_drop.append(idx)
-            
-    df_rolled = pd.concat([main_df, accessories_df.drop(index=rows_to_drop)], ignore_index=True) if rows_to_drop else df
+        eligible.append(pos_i)
+    if not eligible:
+        return df
+
+    # --- target main line per group (positions in main_df)
+    main_price = pd.to_numeric(main_df[price_col], errors="coerce").to_numpy(dtype=float)
+    pos_rows = np.flatnonzero(main_price > 0)
+    cust_arr = main_df["CUSTOMER_NAME"].to_numpy(dtype=object)[pos_rows]
+    cand = pd.DataFrame({"C": cust_arr, "P": main_price[pos_rows], "POS": pos_rows})
+    group_cols = ["C"]
+    if use_brand:
+        cand["B"] = main_df["BRAND"].fillna("").astype(str).str.upper().to_numpy(dtype=object)[pos_rows]
+        group_cols.append("B")
+    # highest price first; a stable sort keeps the first row of a tie first (what idxmax returns)
+    cand = cand.sort_values("P", ascending=False, kind="stable").drop_duplicates(subset=group_cols, keep="first")
+    if use_brand:
+        key_to_pos = {(c, b): p for c, b, p in zip(cand["C"], cand["B"], cand["POS"])}
+    else:
+        key_to_pos = dict(zip(cand["C"], cand["POS"]))
+
+    # add the accessories one by one, in file order (same floating-point result as the original loop)
+    prices = main_df[price_col].to_numpy(dtype=float, copy=True)
+    touched = set()
+    drop_acc_positions = []
+    for pos_i in eligible:
+        key = (acc_cust[pos_i], acc_brand[pos_i]) if use_brand else acc_cust[pos_i]
+        tgt = key_to_pos.get(key)
+        if tgt is None:
+            continue
+        prices[tgt] += acc_val_list[pos_i]
+        touched.add(tgt)
+        drop_acc_positions.append(pos_i)
+
+    if not drop_acc_positions:
+        return df
+
+    col_pos = main_df.columns.get_loc(price_col)
+    idx = np.fromiter(touched, dtype=np.int64)
+    main_df.iloc[idx, col_pos] = prices[idx]
+
+    keep_mask = np.ones(len(accessories_df), dtype=bool)
+    keep_mask[drop_acc_positions] = False
+    kept_accessories = accessories_df[keep_mask]
+    df_rolled = pd.concat([main_df, kept_accessories])
     return df_rolled.reset_index(drop=True)
 
 # =========================================================
@@ -389,18 +466,25 @@ def create_i360_tag(desc: str) -> str:
         return "X5"
     elif "X6" in desc:
         return "X6"
-    elif "X4 Air" in desc:
+    elif "X4 AIR" in desc:
         return "X4 Air"
     return I360_TAG_DEFAULT
 
 def create_oura_tag(desc: str) -> str:
-    if any(k in desc for k in ["CHARGER", "PROTECTOR", "SIZING KIT", "SIZING", "ACCESSORY", "ACCESSORIES"]):
-        return "OURA ACCESSORIES"
-    elif any(k in desc for k in ["RING 4", "RING4"]):
+    if any(k in desc for k in ["RING 4", "RING4"]):
         return "OURA RING 4"
     elif any(k in desc for k in ["RING 5", "RING5"]):
         return "OURA RING 5"
     return OURA_TAG_DEFAULT
+
+def create_ringconn_tag(desc: str) -> str:
+    if any(k in desc for k in ["GEN 2 AIR", "GEN 2 AIR"]):
+        return "RINGCONN GEN 2 AIR"
+    elif any(k in desc for k in ["GEN 2", "GEN2"]):
+        return "RINGCONN GEN 2"
+    elif any(k in desc for k in ["GEN 3", "GEN3"]):
+        return "RINGCONN GEN 3"
+    return "RINGCONN OTHERS"
 
 def resolve_product_tag(brand: str, long_description: str) -> str:
     bnd = str(brand).strip().upper()
@@ -413,6 +497,8 @@ def resolve_product_tag(brand: str, long_description: str) -> str:
         return create_i360_tag(desc)
     elif bnd == "OURA":
         return create_oura_tag(desc)
+    elif bnd == "RINGCONN":
+        return create_ringconn_tag(desc)
     return ""
 
 # =========================================================
@@ -483,13 +569,17 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
             df.loc[mask_rename, "BRAND"] = long_desc[mask_rename].apply(get_first_word)
     return df
 
+PAIR_LATE_ENABLED = True        # second pass: match a leftover return to an EARLIER sale outside the normal window
+PAIR_LATE_MAX_DAYS = 366        # max days between the sale and the late return (None = no limit)
+
+
 def _date_span_days(rows: list, date_list: list) -> int:
     """Days between the earliest and latest receipt date among `rows` (0 if dates are unknown)."""
     stamps = [date_list[i] for i in rows if pd.notna(date_list[i])]
     return (max(stamps) - min(stamps)).days if len(stamps) >= 2 else 0
 
 
-def _nearest_rows(pool: list, anchor: int, date_list: list) -> list:
+def _nearest_rows(pool: list, anchor: int, date_list: list, window) -> list:
     """Rows from `pool` closest in date to `anchor`, inside the matching window and capped in size."""
     anchor_date = date_list[anchor]
     scored = []
@@ -497,7 +587,7 @@ def _nearest_rows(pool: list, anchor: int, date_list: list) -> list:
         gap = 0
         if pd.notna(anchor_date) and pd.notna(date_list[i]):
             gap = abs((date_list[i] - anchor_date).days)
-        if PAIR_MAX_DAYS is not None and gap > PAIR_MAX_DAYS:
+        if window is not None and gap > window:
             continue
         scored.append((gap, i))
     scored.sort()
@@ -535,7 +625,28 @@ def _signature(rows, item_keys: list, qtys: list) -> tuple:
     return tuple(sorted(contents.items()))
 
 
-def _find_pair_candidates(neg: list, pos: list, cents: list, date_list: list, item_keys: list, qtys: list) -> list:
+def _late_return_ok(neg_rows, pos_rows, cents: list, date_list: list, item_keys: list, qtys: list, grouped: bool) -> bool:
+    """
+    Strict gate for the late-return pass (the gap is long, so the amount alone is not enough evidence):
+      - the SALE must be dated on or before the RETURN (a December return can undo a June sale, not the reverse)
+      - the main (largest) line on each side must be the SAME item (non-empty) and the same quantity
+        (a multi-line basket match already proves identical items and quantities, so it skips this check)
+    """
+    sale_dates = [date_list[j] for j in pos_rows]
+    return_dates = [date_list[i] for i in neg_rows]
+    if any(pd.isna(d) for d in sale_dates + return_dates):
+        return False
+    if max(sale_dates) > min(return_dates):
+        return False
+    if grouped:
+        return True
+    main_neg = max(neg_rows, key=lambda i: abs(cents[i]))
+    main_pos = max(pos_rows, key=lambda j: abs(cents[j]))
+    return bool(item_keys[main_neg]) and item_keys[main_neg] == item_keys[main_pos] and qtys[main_neg] == qtys[main_pos]
+
+
+def _find_pair_candidates(neg: list, pos: list, cents: list, date_list: list, item_keys: list, qtys: list,
+                          window=PAIR_MAX_DAYS, late_pass: bool = False) -> list:
     """
     Builds every possible (returns <-> sales) match for one customer where the amounts cancel out:
       - 1 sale line   <-> 1..N return lines  (basket returned as main + accessory/freebie lines,
@@ -544,26 +655,36 @@ def _find_pair_candidates(neg: list, pos: list, cents: list, date_list: list, it
       - 2..N returns  <-> 2..N sales         (same items and quantities returned and re-sold, with the
                                               price re-allocated between the lines; totals must cancel)
     Row ORDER in the file is deliberately ignored: a return may be listed before its sale.
+    `window` is the max day span of one match (None = no limit). With late_pass=True the strict
+    late-return gate (_late_return_ok) is applied to every candidate.
     """
     found = []
 
-    def consider(neg_rows: tuple, pos_rows: tuple) -> None:
+    def consider(neg_rows: tuple, pos_rows: tuple, grouped: bool = False) -> None:
         members = list(neg_rows) + list(pos_rows)
         span = _date_span_days(members, date_list)
-        if PAIR_MAX_DAYS is not None and span > PAIR_MAX_DAYS:
+        if window is not None and span > window:
+            return
+        if late_pass and not _late_return_ok(neg_rows, pos_rows, cents, date_list, item_keys, qtys, grouped):
             return
         found.append((span, len(members), min(members), neg_rows, pos_rows))
 
+    # All lines on one side have the same sign, so a line larger than the other side's total can never be part of
+    # the match, and a pool that cannot reach the total is skipped: this only removes impossible combinations.
+    def _usable(pool: list, target: int) -> list:
+        pool = [i for i in pool if abs(cents[i]) <= target + PAIR_TOLERANCE_CENTS]
+        return pool if sum(abs(cents[i]) for i in pool) >= target - PAIR_TOLERANCE_CENTS else []
+
     for p in pos:
-        pool = _nearest_rows(neg, p, date_list)
-        for k in range(1, PAIR_MAX_SPLIT_LINES + 1):
+        pool = _usable(_nearest_rows(neg, p, date_list, window), abs(cents[p]))
+        for k in range(1, min(PAIR_MAX_SPLIT_LINES, len(pool)) + 1):
             for combo in combinations(pool, k):
                 if abs(sum(cents[i] for i in combo) + cents[p]) <= PAIR_TOLERANCE_CENTS:
                     consider(combo, (p,))
 
     for n in neg:
-        pool = _nearest_rows(pos, n, date_list)
-        for k in range(2, PAIR_MAX_SPLIT_LINES + 1):
+        pool = _usable(_nearest_rows(pos, n, date_list, window), abs(cents[n]))
+        for k in range(2, min(PAIR_MAX_SPLIT_LINES, len(pool)) + 1):
             for combo in combinations(pool, k):
                 if abs(sum(cents[i] for i in combo) + cents[n]) <= PAIR_TOLERANCE_CENTS:
                     consider((n,), combo)
@@ -583,7 +704,7 @@ def _find_pair_candidates(neg: list, pos: list, cents: list, date_list: list, it
                     for pos_combo in combinations(pool, kp):
                         if (abs(neg_total + sum(cents[j] for j in pos_combo)) <= PAIR_TOLERANCE_CENTS
                                 and _signature(pos_combo, item_keys, qtys) == contents):
-                            consider(neg_combo, pos_combo)
+                            consider(neg_combo, pos_combo, grouped=True)
 
     return found
 
@@ -599,6 +720,7 @@ def remove_customer_sale_return_pairs(df: pd.DataFrame, audit_log: list, price_c
     Offsets returns against the sale that cancels them, per customer, so only unmatched
     (genuine) returns remain.
 
+    PASS 1 (normal window, PAIR_MAX_DAYS)
     - Handles split baskets: several return lines (main + accessory + freebie) that add up to one
       repurchased line, the reverse, and the same items returned and re-sold with the price
       re-allocated between lines (multi-line to multi-line, confirmed by item code and quantity).
@@ -607,6 +729,13 @@ def remove_customer_sale_return_pairs(df: pd.DataFrame, audit_log: list, price_c
     - Several separate pairs per customer are matched independently (not "all returns vs one sale").
     - Return + repurchase within PAIR_SAME_EVENT_DAYS are paired first (exchange / re-ring);
       after that the simplest line-for-line matches win. A row is used at most once.
+
+    PASS 2 (late returns, PAIR_LATE_MAX_DAYS) - only on rows PASS 1 left unmatched:
+    - A return that arrives long after its sale (e.g. bought in June, returned in December) is matched
+      to that EARLIER sale. Because the gap is long, the match must be strict: the sale is dated on or
+      before the return, the main line is the same item and quantity, and the amounts cancel.
+      Closest-in-time wins. Rows are labelled "Late" in the audit log.
+
     - Every removed row goes to the audit log with a PAIR_ID so each match can be reviewed.
     """
     if price_col not in df.columns or "CUSTOMER_NAME" not in df.columns:
@@ -635,27 +764,42 @@ def remove_customer_sale_return_pairs(df: pd.DataFrame, audit_log: list, price_c
         if not neg or not pos:
             continue
 
-        candidates = _find_pair_candidates(neg, pos, cents, date_list, item_keys, qtys)
-        candidates.sort(key=lambda c: _pair_priority(c[0], c[1], c[2]))
-
         used: set = set()
+
+        candidates = _find_pair_candidates(neg, pos, cents, date_list, item_keys, qtys, window=PAIR_MAX_DAYS)
+        candidates.sort(key=lambda c: _pair_priority(c[0], c[1], c[2]))
         for span, _, _, neg_rows, pos_rows in candidates:
             members = set(neg_rows) | set(pos_rows)
             if members & used:
                 continue
             used |= members
-            chosen.append((cust, span, neg_rows, pos_rows))
+            chosen.append((cust, span, neg_rows, pos_rows, False))
+
+        if PAIR_LATE_ENABLED:
+            neg_left = [i for i in neg if i not in used]
+            pos_left = [i for i in pos if i not in used]
+            if neg_left and pos_left:
+                late = _find_pair_candidates(neg_left, pos_left, cents, date_list, item_keys, qtys,
+                                             window=PAIR_LATE_MAX_DAYS, late_pass=True)
+                late.sort(key=lambda c: (c[1], c[0], c[2]))   # fewest lines, then closest in time
+                for span, _, _, neg_rows, pos_rows in late:
+                    members = set(neg_rows) | set(pos_rows)
+                    if members & used:
+                        continue
+                    used |= members
+                    chosen.append((cust, span, neg_rows, pos_rows, True))
 
     if not chosen:
         return df
 
     drop_positions = []
-    for pair_id, (cust, span, neg_rows, pos_rows) in enumerate(chosen, start=1):
+    for pair_id, (cust, span, neg_rows, pos_rows, is_late) in enumerate(chosen, start=1):
         members = list(neg_rows) + list(pos_rows)
         block = df.iloc[members].copy()
+        kind = "Late " if is_late else ""
         block["REMOVAL_REASON"] = [
-            f"Customer-Level Matched Return Set ({cust})" if cents[i] < 0
-            else f"Customer-Level Matched Sale Counterpart ({cust})"
+            f"Customer-Level Matched {kind}Return Set ({cust})" if cents[i] < 0
+            else f"Customer-Level Matched {kind}Sale Counterpart ({cust})"
             for i in members
         ]
         block["PAIR_ID"] = pair_id

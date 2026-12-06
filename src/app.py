@@ -152,13 +152,15 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.16.25"
+APP_VERSION = "v3.17.26"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
 
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 SPINNER_INTERVAL_MS = 100     # ~10 spinner frames per second (was 1 per second)
+SPINNER_DELAY_S = 0.4         # a run that ends sooner never shows the spinner / stage banner (no flicker)
+FAST_RUN_S = 0.6              # a run this quick finishes with a short bar animation
 LAYOUT_DEBOUNCE_MS = 40       # normal resize debounce
 SCALE_SETTLE_MS = 220         # extra quiet time after the window lands on a monitor with a different DPI
 
@@ -1531,21 +1533,26 @@ def set_title(suffix=None):
 def set_progress(state):
     """idle | running | success | error"""
     try:
+        if state != "success":
+            _hide_result_chips()
         if state == "running":
+            animate_cancel("progcolor")
             progress.configure(mode="indeterminate", progress_color=INFO_COLOR)
             progress.start()
             return
         progress.stop()
         progress.configure(mode="determinate")
         if state == "success":
-            progress.configure(progress_color=SUCCESS_COLOR)
-            progress.set(0)
-            progress.animate_to(1.0)       # the bar sweeps full instead of snapping
+            # continue from the current position (no reset to empty), fill up and fade blue -> green together
+            ms = 160 if _run_flags["fast"] else 380
+            progress.animate_to(1.0, ms)
+            animate("progcolor", ms, lambda t: progress.configure(progress_color=_mix(INFO_COLOR, SUCCESS_COLOR, t)))
         elif state == "error":
+            # stay where the run stopped, so you can see how far it got, and turn red
             progress.configure(progress_color=ERROR_COLOR)
-            progress.set(0)
-            progress.animate_to(1.0)
+            progress.animate_to(max(getattr(progress, "_pb_value", 0.0), 0.08), 160)
         else:
+            animate_cancel("progcolor")
             progress.set(0)
     except Exception:
         pass
@@ -1591,9 +1598,9 @@ def refresh_steps():
     if not has_file:
         states, hint, hint_color = ("active", "todo", "todo"), "Select a file first to unlock", MUTED_TEXT
     elif busy:
-        states, hint, hint_color = ("done", "active", "todo"), "Running — press Esc to cancel", INFO_COLOR
+        states, hint, hint_color = ("done", "active", "todo"), "Press Esc to cancel", INFO_COLOR
     elif finished:
-        states, hint, hint_color = ("done", "done", "active"), "Done — see results below", SUCCESS_COLOR
+        states, hint, hint_color = ("done", "done", "active"), "See results below", SUCCESS_COLOR
     else:
         states = ("done", "active", "todo")
         if getattr(app, "retail_path", None):
@@ -1622,12 +1629,124 @@ _stage_text = ""
 _typical_text = ""   # "about 14 s" while a run is in progress and enough past runs are known
 
 
-def set_stage(text):
+_stage_n = 0            # stages reported so far in this run
+_stage_marks = []       # (stage text, timestamp) per stage, for the "slowest steps" line
+_run_flags = {"fast": False}
+_chip_widgets = []      # the result chips currently shown under the progress bar
+_stage_expected = None  # how many stages the last successful run of this cleaner reported (None = unknown)
+
+
+def _advance_progress():
+    """Each stage message moves the bar to its share of the run (eased), so the bar shows real progress
+    instead of a looping sweep. The first stage switches the bar from the 'starting' sweep to determinate."""
+    global _stage_n
+    _stage_n += 1
+    if _stage_expected:
+        frac = _stage_n / (_stage_expected + 1)        # +1 keeps a little room for writing the file
+    else:
+        frac = _stage_n / (_stage_n + 4)               # unknown length: approach the end, never reach it
+    frac = min(0.94, frac)
+    try:
+        if _stage_n == 1:
+            progress.stop()
+            progress.configure(mode="determinate")
+            progress.set(0)
+        progress.animate_to(frac, 260)
+    except Exception:
+        pass
+
+
+def _record_stage_count(label, n):
+    """Remembers how many stages a successful run reported, so the next run's bar can be proportional."""
+    if n < 2:
+        return
+    try:
+        stages = CONFIG.get("stages") if isinstance(CONFIG.get("stages"), dict) else {}
+        stages[label] = int(n)
+        CONFIG["stages"] = stages
+        save_config(CONFIG)
+    except Exception:
+        pass
+
+
+def _log_slowest_steps(end_ts):
+    """After a run, names the (up to) three slowest stages so you can see what is worth optimizing."""
+    marks = _stage_marks
+    if len(marks) < 2:
+        return
+    durs = []
+    for i, (text, ts) in enumerate(marks):
+        nxt = marks[i + 1][1] if i + 1 < len(marks) else end_ts
+        durs.append((max(0.0, nxt - ts), text))
+    slow = [d for d in sorted(durs, reverse=True)[:3] if d[0] >= 0.4]
+    if slow:
+        log_message("Slowest steps: " + "  ·  ".join(f"{t.rstrip('.… ')} {sec:.1f}s" for sec, t in slow))
+
+
+_CHIP_WARN_BG = "#3A2E0E"
+
+
+def _hide_result_chips():
+    animate_cancel("chips")
+    for w in _chip_widgets:
+        try:
+            w.destroy()
+        except Exception:
+            pass
+    _chip_widgets.clear()
+    try:
+        result_chips.grid_remove()
+    except Exception:
+        pass
+
+
+def _show_result_chips(row_count, elapsed, stats):
+    """A row of small chips under the progress bar summarising the run; they fade in. Built from the run stats."""
+    _hide_result_chips()
+    stats = stats or {}
+    chips = []   # (text, background, text colour)
+    ri, ro = stats.get("rows_in"), stats.get("rows_out")
+    if ri is not None and ro is not None:
+        chips.append((f"{int(ri):,} → {int(ro):,} rows", SURFACE_BG, WHITE))
+    else:
+        chips.append((f"{int(row_count):,} rows", SURFACE_BG, WHITE))
+    chips.append((f"⏱ {short_duration(elapsed)}", SURFACE_BG, WHITE))
+    if stats.get("pairs"):
+        chips.append((f"{int(stats['pairs']):,} return pairs matched", STEP_DONE_BG, SUCCESS_COLOR))
+    retail = stats.get("retail") or {}
+    if retail.get("online_receipts"):
+        chips.append((f"{int(retail['online_receipts']):,} online transactions", STEP_DONE_BG, SUCCESS_COLOR))
+    if stats.get("interest_unapplied"):
+        chips.append((f"{stats['interest_unapplied']} interest unapplied", _CHIP_WARN_BG, WARNING_COLOR))
+    if stats.get("interest_mismatch"):
+        chips.append((f"{stats['interest_mismatch']} interest mismatch", _CHIP_WARN_BG, WARNING_COLOR))
+    unmapped = len(stats.get("unmapped_stores") or []) + len(retail.get("unmapped_stores") or [])
+    if unmapped:
+        chips.append((f"{unmapped} unmapped store(s)", _CHIP_WARN_BG, WARNING_COLOR))
+    try:
+        for i, (text, bg, fg) in enumerate(chips):
+            lbl = ctk.CTkLabel(result_chips, text=f" {text} ", font=("Segoe UI", 10, "bold"),
+                               fg_color=CARD_BG, text_color=CARD_BG, corner_radius=8, height=22)
+            lbl.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 6), pady=(0, 4))
+            _chip_widgets.append(lbl)
+        result_chips.grid()
+
+        def step(t):
+            for w, (_, bg, fg) in zip(_chip_widgets, chips):
+                w.configure(fg_color=_mix(CARD_BG, bg, t), text_color=_mix(CARD_BG, fg, t))
+
+        animate("chips", 320, step)
+    except Exception:
+        pass
+
+
+def set_stage(text, ts=None):
     """Shows the cleaner's current stage in the banner and the activity log."""
     global _stage_text, _banner_secs
+    _stage_marks.append((text, ts or time.time()))
     _stage_text = text
-    _banner_secs = -1  # refresh the banner on the next spinner frame
     log_message(f"Running: {text}")
+    _advance_progress()
 
 
 def animate_process_state(button, base_text):
@@ -1638,6 +1757,9 @@ def animate_process_state(button, base_text):
     global animation_job, dot_count, _banner_secs
     animation_job = None
     if getattr(app, 'is_processing', False) and not getattr(app, 'cancel_requested', False):
+        if time.time() - start_time < SPINNER_DELAY_S:   # very fast runs finish before any of this would flash
+            animation_job = app.after(SPINNER_INTERVAL_MS, lambda: animate_process_state(button, base_text))
+            return
         button.set_text(f"{SPINNER_FRAMES[dot_count % len(SPINNER_FRAMES)]} Processing...")
 
         elapsed = int(time.time() - start_time)
@@ -1645,9 +1767,8 @@ def animate_process_state(button, base_text):
             _banner_secs = elapsed
             m, s = divmod(elapsed, 60)
             time_str = f"{m} min {s} sec" if m > 0 else f"{s} sec"
-            stage = f"  ·  {_stage_text}" if _stage_text else ""
             typical = f"  ·  usually ~{_typical_text}" if _typical_text else ""
-            set_banner(f"Running {base_text}{stage}  ·  {time_str}{typical}", INFO_COLOR)
+            set_banner(f"Running {base_text}  ·  {time_str}{typical}", INFO_COLOR)
 
         dot_count += 1
         animation_job = app.after(SPINNER_INTERVAL_MS, lambda: animate_process_state(button, base_text))
@@ -1690,7 +1811,7 @@ def _worker_entry(module_name, func_name, file_path, result_q, extra_path=None):
         try:  # cleaners that accept `progress` stream stage messages; older ones simply run as before
             params = inspect.signature(cleaner_func).parameters
             if "progress" in params:
-                kwargs["progress"] = lambda text: result_q.put(("progress", str(text)))
+                kwargs["progress"] = lambda text: result_q.put(("progress", str(text), time.time()))
             if extra_path and "retail_path" in params:   # two-file cleaners (Meta Ads + retail sales)
                 kwargs["retail_path"] = extra_path
         except (TypeError, ValueError):
@@ -1740,7 +1861,7 @@ def poll_worker(button, base_text, default_color, hover_color):
         except _queue.Empty:
             break
         if item[0] == "progress":
-            set_stage(item[1])
+            set_stage(item[1], item[2] if len(item) > 2 else None)
         else:
             msg = item
     if msg is None and not proc.is_alive():
@@ -1748,7 +1869,7 @@ def poll_worker(button, base_text, default_color, hover_color):
             while msg is None:  # the result may have landed just before the process exited
                 item = q.get(timeout=0.3)
                 if item[0] == "progress":
-                    set_stage(item[1])
+                    set_stage(item[1], item[2] if len(item) > 2 else None)
                 else:
                     msg = item
         except _queue.Empty:
@@ -1853,7 +1974,7 @@ def warn_already_cleaned(cleaner_label):
 
 def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_color, force=False, extra_path=None):
     """Runs a cleaner ((module_name, function_name)) in a worker process with live updates and real cancellation."""
-    global start_time, dot_count, _banner_secs, _stage_text, _typical_text
+    global start_time, dot_count, _banner_secs, _stage_text, _typical_text, _stage_n, _stage_expected
     if getattr(app, 'is_processing', False):
         return
 
@@ -1899,6 +2020,9 @@ def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_col
     dot_count = 0
     _banner_secs = -1
     _stage_text = ""
+    _stage_n = 0
+    _stage_marks.clear()
+    _stage_expected = (CONFIG.get("stages") or {}).get(base_text) if isinstance(CONFIG.get("stages"), dict) else None
     animate_process_state(button, base_text)
 
     try:
@@ -2097,9 +2221,6 @@ def log_run_summary(stats):
     if not stats:
         return 0
     warnings = 0
-    rows_in, rows_out = stats.get("rows_in"), stats.get("rows_out")
-    if rows_in is not None and rows_out is not None:
-        log_message(f"Summary: {rows_in:,} rows in, {rows_out:,} rows out (net {rows_out - rows_in:+,})")
     for label, count in stats.get("removed", []):
         log_message(f"   {label}: {count:,} row(s)")
     if stats.get("pairs"):
@@ -2159,13 +2280,21 @@ def handle_success(row_count, output_path, elapsed_seconds, button, base_text, d
         app.cleaned_log.add(_clean_key(app.selected_path, base_text, getattr(app, "current_extra", None)))
     duration_str = format_duration(elapsed_seconds)
 
+    _run_flags["fast"] = elapsed_seconds < FAST_RUN_S
     set_progress("success")
-    log_message(f"Success! Cleaned {row_count} rows in {duration_str}.")
-    warn_count = log_run_summary(stats)
-    if warn_count:
-        set_banner(f"Completed with {warn_count} warning(s) — {int(row_count):,} rows cleaned in {duration_str}. See the Activity Log.", WARNING_COLOR)
+    _ri, _ro = (stats or {}).get("rows_in"), (stats or {}).get("rows_out")
+    if _ri is not None and _ro is not None:
+        log_message(f"Success! {int(_ri):,} rows in, {int(_ro):,} out (net {int(_ro) - int(_ri):+,}) in {duration_str}.")
     else:
-        set_banner(f"Completed — {int(row_count):,} rows cleaned in {duration_str}", SUCCESS_COLOR)
+        log_message(f"Success! Cleaned {int(row_count):,} rows in {duration_str}.")
+    warn_count = log_run_summary(stats)
+    _log_slowest_steps(time.time())
+    if warn_count:
+        set_banner(f"Completed with {warn_count} warning(s) — see the Activity Log.", WARNING_COLOR)
+    else:
+        set_banner("Completed", SUCCESS_COLOR)
+    _record_stage_count(base_text, _stage_n)
+    _show_result_chips(row_count, elapsed_seconds, stats)
     set_title("Completed")
     update_stats(row_count, elapsed_seconds)
     record_timing(base_text, getattr(app, "current_size_mb", None), elapsed_seconds)
@@ -2175,6 +2304,7 @@ def handle_success(row_count, output_path, elapsed_seconds, button, base_text, d
     if relocated:
         log_message("Output settings applied to the cleaned file.")
     open_output_btn.configure(state="normal", fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER)
+    app.after(80, open_output_btn.pulse)      # one soft brighten to draw the eye to the new file
     preview_result_btn.configure(state="normal")
     refresh_steps()
     add_history("warn" if warn_count else "ok", _current_file_name(), base_text,
@@ -2581,7 +2711,7 @@ def _apply_file_check(paths, kinds, modules=None):
             msg = (f"“{Path(paths[0]).name}” looks like a Meta Ads export. The Meta Ads Cleaner needs two files: "
                    "Browse again and Ctrl+click the Meta Ads export together with a retail sales file.")
             log_message(f"Warning: {msg}")
-            set_banner("This looks like a Meta Ads export — select it together with a retail sales file.", WARNING_COLOR)
+            set_banner("This looks like a Meta Ads export — see the Activity Log.", WARNING_COLOR)
         elif mods is None:
             log_message("The file's columns could not be checked here, so every single-file cleaner is left available.")
             set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
@@ -2671,7 +2801,7 @@ def upload_file(_event=None):
     elif len(filenames) > 2:
         log_message(f"Warning: {len(filenames)} files were selected, but the limit is two (one Meta Ads export and one "
                     "retail sales file). Nothing was loaded.")
-        set_banner("Too many files — select one file, or two for the Meta Ads Cleaner.", WARNING_COLOR)
+        set_banner("Too many files — see the Activity Log.", WARNING_COLOR)
     else:
         process_selected_file(filenames)
 
@@ -3353,7 +3483,7 @@ def _explain_unavailable(c):
             msg = (f"The {label} can't clean this file: its columns don't match what that cleaner needs."
                    + (f" This file fits: {', '.join(fits)}." if fits else ""))
     log_message(f"Warning: {msg}")
-    set_banner(msg, WARNING_COLOR)
+    set_banner("Can't run this cleaner on the loaded file — see the Activity Log.", WARNING_COLOR)
 
 
 def start_cleaner(c):
@@ -3737,6 +3867,9 @@ if __name__ == "__main__":
     progress.set(0)
     # A raw Tk canvas is not auto-scaled by CustomTkinter, so its padding goes through px().
     progress.grid(row=1, column=0, columnspan=2, sticky="ew", padx=px(14), pady=(0, px(10)))
+    result_chips = ctk.CTkFrame(operation_card, fg_color="transparent")
+    result_chips.grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 6))
+    result_chips.grid_remove()
 
     # Step 3 - review results
     step3_row, step3_badge, step3_title, _ = make_step_row(left_col, 3, "REVIEW RESULTS")
