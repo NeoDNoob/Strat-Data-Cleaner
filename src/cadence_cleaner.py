@@ -137,12 +137,13 @@ EF_TAG_DEFAULT = "EF Others"
 I360_TAG_DEFAULT = "I360 Others"
 RAPTOR_TAG_DEFAULT = "RAPTOR OTHERS"
 OURA_TAG_DEFAULT = "OURA OTHERS"
+RINGCONN_TAG_DEFAULT = "RINGCONN OTHERS"
 
 BRAND_RULES = {
     "ALTITUDE PIONEER": ["DJI", "INSTA360", "ECOFLOW", "RAPTOR", "YABER", "ENABOT"],
     "ZENITH": ["RINGCONN","OURA","BOOX","COROS","PLAUDAI","GARMIN","SHOKZ","LOOP","POLAR","RAYNEO","EARQUIS"],
     "ALTITUDE": ["ECOFLOW", "INSTA360", "DJI","RINGCONN", "OURA", "BOOX", "COROS","PLAUDAI", "RAPTOR","SHOKZ","YABER","FUJIFILM", "RAYNEO","ENABOT","POLAR","GARMIN","OCCULI","EARQUIS","VULCROX","SONY"],
-    "UG": ["ECOFLOW", "INSTA360", "DJI", "RINGCONN","ANKER","OURA","SHOKZ","YABER","GARMIN","PLAUDAI","RAYNEO","BOOX","COROS","POLAR","RAPTOR","OCCULLI","EARQUIS","VULCROX","SONY"],
+    "UG": ["ECOFLOW", "INSTA360", "DJI", "RINGCONN","ANKER","OURA","SHOKZ","YABER","GARMIN","PLAUDAI","RAYNEO","BOOX","COROS","POLAR","RAPTOR","OCCULLI","EARQUIS","SONY"],
 }
 
 # =========================================================
@@ -452,7 +453,7 @@ def create_ef_tag(desc: str) -> str:
     return EF_TAG_DEFAULT
 
 def create_i360_tag(desc: str) -> str:
-    if "BUNDLE" not in desc and "LIMITED EDITION" not in desc and "GB" not in desc:
+    if "BUNDLE" not in desc and "EDITION" not in desc and "GB" not in desc:
         return I360_TAG_DEFAULT
     if "ACE PRO 2" in desc:
         return "Ace Pro 2"
@@ -473,6 +474,8 @@ def create_i360_tag(desc: str) -> str:
 def create_oura_tag(desc: str) -> str:
     if any(k in desc for k in ["RING 4", "RING4"]):
         return "OURA RING 4"
+    elif any(k in desc for k in ["CHARGER", "SIZING KIT","PROTECTOR","CHARGING CABLE"]):      
+        return OURA_TAG_DEFAULT
     elif any(k in desc for k in ["RING 5", "RING5"]):
         return "OURA RING 5"
     return OURA_TAG_DEFAULT
@@ -480,11 +483,13 @@ def create_oura_tag(desc: str) -> str:
 def create_ringconn_tag(desc: str) -> str:
     if any(k in desc for k in ["GEN 2 AIR", "GEN 2 AIR"]):
         return "RINGCONN GEN 2 AIR"
+    elif any(k in desc for k in ["CHARGER", "SIZING KIT","PROTECTOR","CHARGING CABLE"]):
+        return RINGCONN_TAG_DEFAULT
     elif any(k in desc for k in ["GEN 2", "GEN2"]):
         return "RINGCONN GEN 2"
     elif any(k in desc for k in ["GEN 3", "GEN3"]):
         return "RINGCONN GEN 3"
-    return "RINGCONN OTHERS"
+    return RINGCONN_TAG_DEFAULT
 
 def resolve_product_tag(brand: str, long_description: str) -> str:
     bnd = str(brand).strip().upper()

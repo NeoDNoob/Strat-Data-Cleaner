@@ -1310,7 +1310,7 @@ OURA_TAG_DEFAULT = "OURA OTHERS"
 
 # An Insta360 line is tagged to a camera only when its description marks it as a bundle / edition / memory size.
 # "STANDARD" is NOT in the Cadence cleaner's version; it was already part of this file's unit-type rule, so both now agree.
-I360_BUNDLE_TERMS = ("BUNDLE", "LIMITED EDITION", "GB", "STANDARD")
+I360_BUNDLE_TERMS = ("BUNDLE", "EDITION", "GB", "STANDARD")
 
 
 def create_raptor_tag(desc: str) -> str:
@@ -1351,11 +1351,11 @@ def create_ringconn_tag(desc: str) -> str:
     if any(k in desc for k in ["CHARGER", "PROTECTOR", "SIZING KIT", "SIZING", "ACCESSORY", "ACCESSORIES"]):
         return "RINGCONN ACCESSORIES"
     elif any(k in desc for k in ["GEN 2 AIR", "GEN2AIR"]):
-        return "RINGCONN RING 1"
+        return "RINGCONN RING 2 AIR"
     elif any(k in desc for k in ["GEN 2", "GEN2"]):
-        return "RINGCONN RING 2"
+        return "RINGCONN GEN 2"
     elif any(k in desc for k in ["GEN 3", "GEN3"]):
-        return "RINGCONN RING 3"
+        return "RINGCONN GEN 3"
     return RINGCONN_TAG_DEFAULT
 
 def create_i360_tag(desc: str) -> str:
