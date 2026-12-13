@@ -22,6 +22,8 @@ import re
 import math
 import csv
 import shutil
+import webbrowser
+import urllib.request
 from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageTk
@@ -32,7 +34,7 @@ except ImportError:
     winsound = None
 
 if TYPE_CHECKING:  # never runs; lets PyInstaller discover the cleaner modules that the worker imports by name
-    import cadence_cleaner, brand_performance_cleaner, existing_db_cleaner, brand_model_cleaner, database_cleaner, meta_ads_cleaner  # noqa: F401
+    import cadence_cleaner, existing_db_cleaner, brand_model_cleaner, database_cleaner, meta_ads_cleaner, pending_monitoring_cleaner  # noqa: F401
 
 # --- Fix Taskbar Icon Grouping on Windows ---
 try:
@@ -84,9 +86,6 @@ DB_COLOR = "#15363A"
 DB_HOVER = "#1B494C"
 DB_ACCENT = "#14B8A6"
 DB_TEXT_COLOR = WHITE
-BRAND_COLOR = "#302044"
-BRAND_HOVER = "#432D5E"
-BRAND_ACCENT = "#A78BFA"
 EXISTING_DB_COLOR = "#3B2B24"
 EXISTING_DB_HOVER = "#52392D"
 EXISTING_DB_ACCENT = "#F59E0B"
@@ -96,6 +95,9 @@ BRAND_MODEL_ACCENT = "#F472B6"
 META_ADS_COLOR = "#12303F"
 META_ADS_HOVER = "#1A435A"
 META_ADS_ACCENT = "#38BDF8"
+PENDING_COLOR = "#302044"      # took over the Brand Performance slot and colours (amber was Existing DB's twin)
+PENDING_HOVER = "#432D5E"
+PENDING_ACCENT = "#A78BFA"
 
 CANCEL_COLOR = "#7F1D1D"
 CANCEL_HOVER = "#991B1B"
@@ -152,7 +154,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.17.27"
+APP_VERSION = "v3.18.27"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -634,7 +636,7 @@ class GradientButton(tk.Canvas):
         self._tween_hover(duration=380)
 
     def set_keycap(self, text):
-        """Shows a small key hint (e.g. the 1-6 shortcut) in the button's right corner."""
+        """Shows a small key hint (e.g. the number-key shortcut) in the button's right corner."""
         self._gb_cap = str(text)
         self._gb_cap_key = None
         self._schedule(immediate=True)
@@ -989,6 +991,51 @@ def save_config(cfg):
             json.dump(cfg, f)
     except Exception:
         pass
+
+
+# ======================================================================
+# Update check (reads the successful GitHub Actions runs; the version number comes from the run title)
+# ======================================================================
+UPDATE_REPO = "NeoDNoob/Strat-Data-Cleaner"
+UPDATE_RUNS_URL = f"https://api.github.com/repos/{UPDATE_REPO}/actions/runs?status=success&per_page=30"
+UPDATE_PAGE_URL = f"https://github.com/{UPDATE_REPO}/actions"   # fallback if a run has no link
+UPDATE_CACHE_HOURS = 4        # GitHub allows 60 anonymous calls/hour per IP, so the answer is cached
+UPDATE_TIMEOUT_S = 6
+_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+
+
+def _parse_version(text):
+    """Highest x.y.z found in the text as a tuple of ints (so 3.18.27 > 3.9.1), or None."""
+    found = [tuple(int(n) for n in m) for m in _VERSION_RE.findall(text or "")]
+    return max(found) if found else None
+
+
+def check_for_update(force=False):
+    """Runs in a background thread; never touches the UI and never raises.
+    Returns {"status": "newer" | "current" | "error", "version": (x, y, z), "url": str, "fresh": bool}.
+    'fresh' is True when the answer came from GitHub (the caller then saves it to the cache)."""
+    try:
+        current = _parse_version(APP_VERSION)
+        cache = load_config().get("update_check") or {}
+        latest, url, fresh = None, UPDATE_PAGE_URL, False
+        if (not force and cache.get("version") and
+                time.time() - float(cache.get("t", 0)) < UPDATE_CACHE_HOURS * 3600):
+            latest, url = tuple(cache["version"]), cache.get("url") or UPDATE_PAGE_URL
+        else:
+            req = urllib.request.Request(UPDATE_RUNS_URL, headers={
+                "Accept": "application/vnd.github+json", "User-Agent": "StratDataCleaner-UpdateCheck"})
+            with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S) as resp:
+                runs = json.load(resp).get("workflow_runs", [])
+            for run in runs:   # successful runs only; titles without a version (typos, other merges) are skipped
+                v = _parse_version(f"{run.get('display_title') or ''} {run.get('head_branch') or ''}")
+                if v and (latest is None or v > latest):
+                    latest, url = v, run.get("html_url") or UPDATE_PAGE_URL
+            fresh = True
+        if latest is None or current is None:
+            return {"status": "error"}
+        return {"status": "newer" if latest > current else "current", "version": latest, "url": url, "fresh": fresh}
+    except Exception:
+        return {"status": "error"}
 
 
 # ======================================================================
@@ -2221,6 +2268,16 @@ def log_run_summary(stats):
     if not stats:
         return 0
     warnings = 0
+    for note in stats.get("notes") or []:        # Pending Monitoring Cleaner: what it changed
+        log_message(f"   {note}")
+    issues = stats.get("issues") or []           # ...and what it left for a person to check
+    if issues:
+        warnings += 1
+        log_message(f"Warning: {len(issues)} item(s) to review in the workbook:")
+        for line in issues[:40]:
+            log_message(f"   {line}")
+        if len(issues) > 40:
+            log_message(f"   … (+{len(issues) - 40} more)")
     for label, count in stats.get("removed", []):
         log_message(f"   {label}: {count:,} row(s)")
     if stats.get("pairs"):
@@ -2276,6 +2333,31 @@ def handle_success(row_count, output_path, elapsed_seconds, button, base_text, d
     relocated = _final_path != output_path
     output_path = _final_path
     app.run_done = True
+    app.last_output_path = output_path     # first: the cleaned file must stay reachable even if a later step fails
+    warn_count = 0
+    try:
+        warn_count = _report_success(row_count, elapsed_seconds, base_text, stats)
+    except Exception:
+        log_message("Error: the file was cleaned and saved, but the run summary could not be shown: "
+                    + traceback.format_exc().strip().splitlines()[-1])
+    log_message(f"Saved to: {output_path}")
+    if relocated:
+        log_message("Output settings applied to the cleaned file.")
+    open_output_btn.configure(state="normal", fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER)
+    app.after(80, open_output_btn.pulse)      # one soft brighten to draw the eye to the new file
+    preview_result_btn.configure(state="normal")
+    for step in (refresh_steps,
+                 lambda: add_history("warn" if warn_count else "ok", _current_file_name(), base_text, rows=int(row_count),
+                                     elapsed=elapsed_seconds, warns=warn_count, output=output_path),
+                 lambda: notify_done("warning" if warn_count else "success", elapsed_seconds)):
+        try:
+            step()
+        except Exception:
+            log_message("Error: " + traceback.format_exc().strip().splitlines()[-1])
+
+
+def _report_success(row_count, elapsed_seconds, base_text, stats):
+    """Log lines, banner, chips and session stats of a finished run. Returns how many warnings it raised."""
     if getattr(app, "selected_path", None):
         app.cleaned_log.add(_clean_key(app.selected_path, base_text, getattr(app, "current_extra", None)))
     duration_str = format_duration(elapsed_seconds)
@@ -2298,18 +2380,7 @@ def handle_success(row_count, output_path, elapsed_seconds, button, base_text, d
     set_title("Completed")
     update_stats(row_count, elapsed_seconds)
     record_timing(base_text, getattr(app, "current_size_mb", None), elapsed_seconds)
-
-    app.last_output_path = output_path
-    log_message(f"Saved to: {output_path}")
-    if relocated:
-        log_message("Output settings applied to the cleaned file.")
-    open_output_btn.configure(state="normal", fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER)
-    app.after(80, open_output_btn.pulse)      # one soft brighten to draw the eye to the new file
-    preview_result_btn.configure(state="normal")
-    refresh_steps()
-    add_history("warn" if warn_count else "ok", _current_file_name(), base_text,
-                rows=int(row_count), elapsed=elapsed_seconds, warns=warn_count, output=output_path)
-    notify_done("warning" if warn_count else "success", elapsed_seconds)
+    return warn_count
 
 
 # ======================================================================
@@ -2518,11 +2589,17 @@ _RETAIL_HEADER = {"store_name", "rcpt_date", "receipt_no", "brand", "tag"}
 # A cleaner's button is enabled only when the loaded file has a header row containing all of them.
 _CLEANER_HEADERS = {
     "cadence_cleaner": {"STORE_NAME", "BRAND", "EXT_PRICE_W_TAX", "RECEIPT_NO", "CUSTOMER_NAME"},
-    "brand_performance_cleaner": {"STORE_NAME", "BRAND", "EXT_PRICE_W_TAX", "RECEIPT_NO", "CUSTOMER_NAME"},
     "database_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX"},
     "brand_model_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX", "BRAND", "LONG_DESCRIPTION"},
     "existing_db_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "SALE_AMOUNT"},   # a file the Database Cleaner made
+    "pending_monitoring_cleaner": {"DATE", "CUSTOMER_NAME", "CONTACT_NUMBER", "POSTED_BY", "ITEM_DESCRIPTION_(SOH)"},
 }
+# Pending Monitoring workbooks also come from stores with their own columns, so besides the SD2 header above the
+# workbook is recognised by its shape: a Summary or Reference/Lists sheet plus a sheet with a Date and a Status
+# column in its first rows (kept in sync with REFERENCE_NAMES / header_roles in pending_monitoring_cleaner.py).
+_PENDING_SUPPORT_SHEETS = {"summary", "reference", "references", "ref", "lists", "list", "dropdown", "dropdowns",
+                           "lookup", "lookups"}
+_PENDING_HEADER_ROWS = 10
 _SNIFF_ROWS = 100          # how far down the cleaners themselves look for the header row
 
 
@@ -2549,6 +2626,15 @@ def _modules_of_rows(rows):
     return found
 
 
+def _pending_store_rows(rows):
+    """True when one of the first rows reads like a store's header: a Date column and a Status column."""
+    for row in rows[:_PENDING_HEADER_ROWS]:
+        cells = [re.sub(r"[\s_]+", " ", str(v)).strip().lower() for v in row if v is not None and str(v).strip()]
+        if any(re.search(r"\bdate\b", c) for c in cells) and any(re.search(r"\bstatus\b", c) for c in cells):
+            return True
+    return False
+
+
 def _sniff_file(path):
     """(kind, modules) from the first rows only. kind: 'meta', 'retail', 'other' (readable, neither) or 'unreadable'.
     modules: the single-file cleaners this file's columns fit, or None when the columns cannot be checked.
@@ -2563,11 +2649,15 @@ def _sniff_file(path):
             import openpyxl
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                kind, modules = None, set()
+                kind, modules, names, store_like = None, set(), set(), False
                 for ws in wb.worksheets:
                     rows = list(ws.iter_rows(min_row=1, max_row=_SNIFF_ROWS, values_only=True))
                     kind = kind or _kind_of_rows(rows[:15])
                     modules |= _modules_of_rows(rows)
+                    names.add(ws.title.strip().lower())
+                    store_like = store_like or _pending_store_rows(rows)
+                if store_like and names & _PENDING_SUPPORT_SHEETS:
+                    modules.add("pending_monitoring_cleaner")
                 return (kind or "other"), modules
             finally:
                 wb.close()
@@ -3462,7 +3552,7 @@ def open_output_settings(_event=None):
 
 
 def _explain_unavailable(c):
-    """Why a cleaner cannot run right now (the 1-6 keys bypass the disabled buttons, so this is checked here too)."""
+    """Why a cleaner cannot run right now (the number keys bypass the disabled buttons, so this is checked here too)."""
     first, second = getattr(app, "selected_path", None), getattr(app, "retail_path", None)
     label = c["label"]
     if not first:
@@ -3794,15 +3884,15 @@ if __name__ == "__main__":
                                  border_color=CADENCE_ACCENT, state="disabled", **button_style)
     database_btn = GradientButton(btn_frame, text="Database Cleaner", fg_color=DB_COLOR, hover_color=DB_HOVER,
                                   border_color=DB_ACCENT, state="disabled", **button_style)
-    brand_performance_btn = GradientButton(btn_frame, text="Brand Performance Cleaner", fg_color=BRAND_COLOR, hover_color=BRAND_HOVER,
-                                           border_color=BRAND_ACCENT, state="disabled", **button_style)
+    pending_btn = GradientButton(btn_frame, text="Pending Monitoring Cleaner", fg_color=PENDING_COLOR, hover_color=PENDING_HOVER,
+                                 border_color=PENDING_ACCENT, state="disabled", **button_style)
     existing_db_btn = GradientButton(btn_frame, text="Existing DB Cleaner", fg_color=EXISTING_DB_COLOR, hover_color=EXISTING_DB_HOVER,
                                      border_color=EXISTING_DB_ACCENT, state="disabled", **button_style)
     brand_model_btn = GradientButton(btn_frame, text="Brand-Model Cleaner", fg_color=BRAND_MODEL_COLOR, hover_color=BRAND_MODEL_HOVER,
                                        border_color=BRAND_MODEL_ACCENT, state="disabled", **button_style)
     meta_ads_btn = GradientButton(btn_frame, text="Meta Ads Cleaner", fg_color=META_ADS_COLOR, hover_color=META_ADS_HOVER,
                                   border_color=META_ADS_ACCENT, state="disabled", **button_style)
-    cleaner_buttons = [cadence_btn, database_btn, brand_performance_btn, existing_db_btn, brand_model_btn, meta_ads_btn]
+    cleaner_buttons = [cadence_btn, database_btn, pending_btn, existing_db_btn, brand_model_btn, meta_ads_btn]
 
     # The module/function pairs are imported by name inside the worker process.
     CLEANERS = [
@@ -3810,8 +3900,8 @@ if __name__ == "__main__":
          "accent": CADENCE_ACCENT, "module": "cadence_cleaner", "func": "process_cadence", "desc": "Cadence report. Adds CATEGORY, CHANNEL and PRODUCT_TAG (Raptor, EcoFlow, Insta360, Oura). Offsets returns and rolls up interest and accessories."},
         {"btn": database_btn, "label": "Database Cleaner", "color": DB_COLOR, "hover": DB_HOVER,
          "accent": DB_ACCENT, "module": "database_cleaner", "func": "process_database", "desc": "Database export with standard store names (e.g. Altitude Alabang Town Center). Offsets returns and rolls up interest and accessories."},
-        {"btn": brand_performance_btn, "label": "Brand Performance Cleaner", "color": BRAND_COLOR, "hover": BRAND_HOVER,
-         "accent": BRAND_ACCENT, "module": "brand_performance_cleaner", "func": "process_brand_performance", "desc": "Brand performance report. Adds CHANNEL_SEGMENT, TRACKED_BRAND and QUARTER, and removes store-days with a negative total."},
+        {"btn": pending_btn, "label": "Pending Monitoring Cleaner", "color": PENDING_COLOR, "hover": PENDING_HOVER,
+         "accent": PENDING_ACCENT, "module": "pending_monitoring_cleaner", "func": "process_pending_monitoring", "desc": "Pending Monitoring workbook, any store layout (each sheet is read by its own headers). Outputs only the store sheets (Summary and PROC removed; Reference kept for the dropdowns), trims empty formatting, tidies Status colours and dropdowns (keeping each store's own), fixes status spelling and typo'd dates. Lists what needs a manual check."},
         {"btn": existing_db_btn, "label": "Existing DB Cleaner", "color": EXISTING_DB_COLOR, "hover": EXISTING_DB_HOVER,
          "accent": EXISTING_DB_ACCENT, "module": "existing_db_cleaner", "func": "process_existing_database", "desc": "Re-cleans a database file you already cleaned (reads its DatabaseCleanTable): refreshes month/week/quarter, offsets returns, rolls up interest and accessories."},
         {"btn": brand_model_btn, "label": "Brand-Model Cleaner", "color": BRAND_MODEL_COLOR, "hover": BRAND_MODEL_HOVER,
@@ -3822,10 +3912,10 @@ if __name__ == "__main__":
     for _c in CLEANERS:
         _c["btn"].configure(command=lambda c=_c: start_cleaner(c))
     for _i, _c in enumerate(CLEANERS):
-        _c["btn"].set_keycap(str(_i + 1))      # the 1-6 shortcut, shown on the button itself
+        _c["btn"].set_keycap(str(_i + 1))      # the number-key shortcut, shown on the button itself
 
     # One-line description of whichever cleaner the pointer (or keyboard focus) is on.
-    DESC_DEFAULT = "Hover over a cleaner to see what it is for."   # the 1–6 keys are on the buttons and in the footer
+    DESC_DEFAULT = "Hover over a cleaner to see what it is for."   # the number keys are on the buttons and in the footer
     # The label sits in a frame whose height is reserved for the LONGEST description at the current width
     # (see _fit_desc_box), so hovering from button to button can never resize or reflow the window.
     desc_frame = ctk.CTkFrame(left_col, fg_color="transparent", height=32)
@@ -4016,11 +4106,63 @@ if __name__ == "__main__":
     # Footer
     # ------------------------------------------------------------------
     footer_frame.grid_columnconfigure(1, weight=1)
-    footer_label = ctk.CTkLabel(footer_frame, text=f"STRAT DATA CLEANER  •  {APP_VERSION}", font=("Segoe UI", 10, "bold"), text_color=MUTED_TEXT)
+    footer_left = ctk.CTkFrame(footer_frame, fg_color="transparent")
+    footer_label = ctk.CTkLabel(footer_left, text=f"STRAT DATA CLEANER  •  {APP_VERSION}", font=("Segoe UI", 10, "bold"), text_color=MUTED_TEXT)
+    footer_label.pack(side="left")
     footer_hint = ctk.CTkLabel(footer_frame, text=f"Ctrl+O  Browse    ·    1–{len(CLEANERS)}  Run cleaner    ·    Esc  Cancel    ·    Ctrl+L  Clear log",
                                font=("Segoe UI", 10), text_color=MUTED_TEXT)
     footer_credit = ctk.CTkLabel(footer_frame, text=f"Retail Strategy Division · Data Analytics · {CURRENT_YEAR}", font=("Segoe UI", 10),
                                  text_color=MUTED_TEXT)
+
+    # ------------------------------------------------------------------
+    # Update check: background thread -> queue -> polled on the UI thread (Tk is not thread-safe)
+    # ------------------------------------------------------------------
+    _update = {"q": _queue.Queue(), "url": UPDATE_PAGE_URL, "manual": False, "busy": False}
+    update_btn = ctk.CTkButton(footer_left, text="", height=18, corner_radius=9, border_width=0,
+                               font=("Segoe UI", 10, "bold"), fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE,
+                               text_color=WHITE, command=lambda: webbrowser.open(_update["url"]))
+
+    def _poll_update(tries=0):
+        try:
+            result = _update["q"].get_nowait()
+        except _queue.Empty:
+            if tries < 80:   # the request itself times out after UPDATE_TIMEOUT_S, so this always ends
+                app.after(300, lambda: _poll_update(tries + 1))
+            else:
+                _update["busy"] = False
+            return
+        _update["busy"] = False
+        manual = _update["manual"]
+        if result["status"] == "error":
+            if manual:
+                log_message("Could not check for updates (offline, or GitHub did not answer). Try again later.")
+            return
+        if result.get("fresh"):
+            cfg = load_config()
+            cfg["update_check"] = {"t": time.time(), "version": list(result["version"]), "url": result["url"]}
+            save_config(cfg)
+        latest_txt = "v" + ".".join(str(n) for n in result["version"])
+        if result["status"] == "newer":
+            _update["url"] = result["url"]
+            update_btn.configure(text=f"⬆  Update available: {latest_txt}")
+            if not update_btn.winfo_manager():
+                update_btn.pack(side="left", padx=(12, 0))
+            log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to open the download page.")
+        elif manual:
+            log_message(f"Success: you are on the latest version ({APP_VERSION}).")
+
+    def start_update_check(event=None, manual=False):
+        if _update["busy"]:
+            return
+        _update["busy"] = True
+        _update["manual"] = manual
+        if manual:
+            log_message("Checking for updates...")
+        threading.Thread(target=lambda: _update["q"].put(check_for_update(force=manual)), daemon=True).start()
+        app.after(300, _poll_update)
+
+    app.bind("<Control-u>", lambda e: start_update_check(manual=True))
+    app.bind("<Control-U>", lambda e: start_update_check(manual=True))
 
 
     # ======================================================================
@@ -4138,7 +4280,7 @@ if __name__ == "__main__":
         _layout["stacked_footer"] = stacked
         top_pad = 3 if _layout["compact"] else 6
         footer_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(top_pad, 0))
-        footer_label.grid(row=0, column=0, sticky="w")
+        footer_left.grid(row=0, column=0, sticky="w")
         footer_credit.grid(row=0, column=2, sticky="e")
         if stacked:
             footer_hint.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
@@ -4475,6 +4617,7 @@ if __name__ == "__main__":
     except Exception:
         pass
     _reveal_app()
+    app.after(1500, start_update_check)   # silent: only speaks up when a newer version exists
 
     # Optional diagnostics: set STRAT_PERF_LOG=1 to log every moment the UI loop was blocked for 80 ms or more.
     if os.environ.get("STRAT_PERF_LOG"):
