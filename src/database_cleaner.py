@@ -96,6 +96,7 @@ STORE_NAME_MAP = {
     "OURA SM NUVALI": "Oura SM City Nuvali",
     "RAPTOR FESTIVAL MALL": "Raptor Festival Mall",
     "RAPTOR UP TOWN MALL": "Raptor Uptown Mall",
+    "RAPTOR DASMA": "Raptor SM Dasma",
     "RAP FESTIVAL MALL": "Raptor Festival Mall",
     "RAP SM NORTH EDSA": "Raptor SM North Edsa",
     "RAP GATEWAY MALL": "Raptor Gateway",
