@@ -10,33 +10,109 @@ jobs:
     strategy:
       matrix:
         os: [windows-latest, macos-latest]
-    
+
     steps:
     - name: Checkout Code
       uses: actions/checkout@v4
-    
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
         python-version: '3.15'
-        
+
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
         pip install customtkinter pandas openpyxl pillow pyinstaller
-        
+
     - name: Build Windows Executable
       if: matrix.os == 'windows-latest'
       run: |
         pyinstaller --noconsole --onefile --name="Strat Data Cleaner" --icon="assets/strat_data_cleaner.ico" --add-data "assets;assets" src/app.py
-        
+
     - name: Build macOS Application
       if: matrix.os == 'macos-latest'
       run: |
         pyinstaller --noconsole --onedir --name="Strat Data Cleaner" --icon="assets/strat_data_cleaner.ico" --add-data "assets:assets" src/app.py
-        
+
     - name: Upload Build Artifacts
       uses: actions/upload-artifact@v4
       with:
         name: Strat-Data-Cleaner-${{ matrix.os }}
         path: dist/
+
+    # ---- Files that get attached to the GitHub Release (names must stay exactly like this: the app finds them by name)
+    - name: Prepare release file (Windows)
+      if: matrix.os == 'windows-latest'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Path release -Force | Out-Null
+        Copy-Item "dist/Strat Data Cleaner.exe" "release/Strat-Data-Cleaner-windows.exe"
+
+    - name: Prepare release file (macOS)
+      if: matrix.os == 'macos-latest'
+      run: |
+        mkdir -p release
+        ditto -c -k --keepParent "dist/Strat Data Cleaner.app" "release/Strat-Data-Cleaner-macos.zip"
+
+    - name: Upload release file
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ matrix.os }}
+        path: release/*
+
+  release:
+    # Publishes a GitHub Release once per version. If the version in src/app.py was not bumped
+    # (so that release already exists), this job does nothing and the push is just a normal build.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Read version from src/app.py
+      id: version
+      run: |
+        VERSION=$(grep -oP 'APP_VERSION\s*=\s*"\K[^"]+' src/app.py | head -n 1)
+        if [ -z "$VERSION" ]; then
+          echo "Could not find APP_VERSION in src/app.py" >&2
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Version found: $VERSION"
+
+    - name: Check whether this release already exists
+      id: exists
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if gh release view "${{ steps.version.outputs.version }}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "Release ${{ steps.version.outputs.version }} already exists - skipping."
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download release files
+      if: steps.exists.outputs.exists == 'false'
+      uses: actions/download-artifact@v4
+      with:
+        pattern: release-*
+        path: release
+        merge-multiple: true
+
+    - name: Create GitHub Release
+      if: steps.exists.outputs.exists == 'false'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        ls -l release
+        SUBJECT=$(git log -1 --pretty=%s)
+        gh release create "$VERSION" release/* \
+          --repo "${{ github.repository }}" \
+          --target "${{ github.sha }}" \
+          --title "$VERSION" \
+          --notes "Automated build of $VERSION: $SUBJECT"
