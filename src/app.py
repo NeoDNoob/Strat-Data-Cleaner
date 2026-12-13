@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.18.31"
+APP_VERSION = "v3.18.32"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1005,6 +1005,16 @@ UPDATE_CACHE_HOURS = 4        # GitHub allows 60 anonymous calls/hour per IP, so
 UPDATE_TIMEOUT_S = 6
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 _UA = {"User-Agent": "StratDataCleaner-Updater"}
+UPDATE_LOG_PATH = Path.home() / ".strat_data_cleaner_update.log"   # survives the restart, so a failed update leaves evidence
+
+
+def update_trace(msg):
+    """Append one timestamped line to the update log. Never raises."""
+    try:
+        with open(UPDATE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  [{APP_VERSION}]  {msg}\n")
+    except Exception:
+        pass
 
 
 def _parse_version(text):
@@ -1096,12 +1106,16 @@ def install_downloaded_update(new_path, exe=None):
     Rolls back and raises if anything fails, so the user is never left without a working app."""
     exe = Path(exe or sys.executable)
     bak = exe.with_name(exe.name + ".old")
+    update_trace(f"install: exe={exe} new={new_path} exists(exe)={exe.exists()} exists(new)={Path(new_path).exists()}")
     os.replace(exe, bak)                      # also replaces an older .old backup
+    update_trace("install: current exe renamed to .old")
     try:
         os.replace(new_path, exe)
-    except Exception:
+    except Exception as e:
+        update_trace(f"install: FAILED to move new file into place ({e!r}); restoring the original")
         os.replace(bak, exe)                  # put the original back
         raise
+    update_trace("install: new exe is now in place")
 
 
 def relaunch_app(exe=None):
@@ -1111,17 +1125,33 @@ def relaunch_app(exe=None):
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the new exe must unpack itself, not reuse our temp folder
     subprocess.Popen([exe], env=env, cwd=str(Path(exe).parent), close_fds=True,
                      creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    update_trace(f"relaunch: started {exe}")
 
 
 def cleanup_after_update():
-    """Remove the backup / half-finished download left behind by a previous update."""
+    """Remove the backup / half-finished download left by an update. The previous version may still be shutting
+    down (its exe is locked), so the backup deletion is retried in the background for about 30 seconds."""
     if not can_self_update():
         return
-    for suffix in (".old", ".new"):
+    update_trace(f"startup: running from {sys.executable}; .old exists={Path(sys.executable + '.old').exists()}, "
+                 f".new exists={Path(sys.executable + '.new').exists()}")
+
+    def _work():
         try:
-            Path(sys.executable + suffix).unlink()
+            Path(sys.executable + ".new").unlink()
         except OSError:
             pass
+        old = Path(sys.executable + ".old")
+        for _ in range(30):
+            try:
+                old.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(1)
+
+    threading.Thread(target=_work, daemon=True).start()
 
 
 # ======================================================================
@@ -4239,7 +4269,7 @@ if __name__ == "__main__":
             log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to update.")
             first_line = next((ln.strip() for ln in (info.get("notes") or "").splitlines() if ln.strip()), "")
             if first_line:
-                log_message(f"What's new: {first_line[:140]}")
+                log_message(f"{first_line[:140]}")
         elif manual:
             log_message(f"Success: you are on the latest version ({APP_VERSION}).")
 
@@ -4286,8 +4316,10 @@ if __name__ == "__main__":
             app.after(200, _poll_download)
             return
         if kind == "error":
+            update_trace(f"download: FAILED ({payload})")
             _finish_update_failed(payload)
             return
+        update_trace(f"download: ok -> {payload}")
         update_btn.configure(text="Installing...")
         try:
             install_downloaded_update(payload)
@@ -4296,12 +4328,15 @@ if __name__ == "__main__":
                 Path(payload).unlink()
             except OSError:
                 pass
+            update_trace(f"install: FAILED ({e!r})")
             _finish_update_failed(f"could not replace the program file ({e})")
             return
         log_message("Update installed. Restarting...")
+        update_trace("restarting")
         try:
             relaunch_app()
         except Exception as e:
+            update_trace(f"relaunch: FAILED ({e!r})")
             _update["updating"] = False
             update_btn.configure(text="Restart the app", state="disabled")
             log_message(f"The update is installed, but the app could not restart itself ({e}). "
@@ -4345,6 +4380,7 @@ if __name__ == "__main__":
             log_message("This app's folder is read-only, so it cannot update itself. Opening the release page instead.")
             webbrowser.open(info.get("url") or UPDATE_PAGE_URL)
             return
+        update_trace(f"click: updating to {latest_txt}; exe={sys.executable}; asset={asset.get('name')} ({asset.get('size')} bytes)")
         _update["updating"] = True
         _update["progress"] = (0, 0)
         update_btn.configure(state="disabled", text="Downloading...  0%")
