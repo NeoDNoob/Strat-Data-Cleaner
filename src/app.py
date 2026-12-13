@@ -22,6 +22,8 @@ import re
 import math
 import csv
 import shutil
+import hashlib
+import tempfile
 import webbrowser
 import urllib.request
 from tkinter import ttk
@@ -154,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.18.27"
+APP_VERSION = "v3.18.29"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -994,14 +996,15 @@ def save_config(cfg):
 
 
 # ======================================================================
-# Update check (reads the successful GitHub Actions runs; the version number comes from the run title)
+# Update check + self-update (reads the newest GitHub Release; the Windows .exe asset is downloaded and swapped in)
 # ======================================================================
 UPDATE_REPO = "NeoDNoob/Strat-Data-Cleaner"
-UPDATE_RUNS_URL = f"https://api.github.com/repos/{UPDATE_REPO}/actions/runs?status=success&per_page=30"
-UPDATE_PAGE_URL = f"https://github.com/{UPDATE_REPO}/actions"   # fallback if a run has no link
+UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"   # ignores drafts and pre-releases
+UPDATE_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 UPDATE_CACHE_HOURS = 4        # GitHub allows 60 anonymous calls/hour per IP, so the answer is cached
 UPDATE_TIMEOUT_S = 6
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_UA = {"User-Agent": "StratDataCleaner-Updater"}
 
 
 def _parse_version(text):
@@ -1010,32 +1013,141 @@ def _parse_version(text):
     return max(found) if found else None
 
 
+def _pick_asset(assets):
+    """The Windows build: an .exe asset (the one with 'win' in its name if there are several)."""
+    exes = [a for a in assets if (a.get("name") or "").lower().endswith(".exe")]
+    for a in exes:
+        if "win" in a["name"].lower():
+            return a
+    return exes[0] if len(exes) == 1 else None
+
+
+def can_self_update():
+    """Only the packaged Windows exe can replace itself; everything else just opens the release page."""
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
 def check_for_update(force=False):
     """Runs in a background thread; never touches the UI and never raises.
-    Returns {"status": "newer" | "current" | "error", "version": (x, y, z), "url": str, "fresh": bool}.
+    Returns {"status": "newer"|"current"|"error", "info": {...}, "fresh": bool}.
     'fresh' is True when the answer came from GitHub (the caller then saves it to the cache)."""
     try:
         current = _parse_version(APP_VERSION)
         cache = load_config().get("update_check") or {}
-        latest, url, fresh = None, UPDATE_PAGE_URL, False
         if (not force and cache.get("version") and
                 time.time() - float(cache.get("t", 0)) < UPDATE_CACHE_HOURS * 3600):
-            latest, url = tuple(cache["version"]), cache.get("url") or UPDATE_PAGE_URL
+            info, fresh = cache, False
         else:
-            req = urllib.request.Request(UPDATE_RUNS_URL, headers={
-                "Accept": "application/vnd.github+json", "User-Agent": "StratDataCleaner-UpdateCheck"})
+            req = urllib.request.Request(UPDATE_API_URL, headers={**_UA, "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S) as resp:
-                runs = json.load(resp).get("workflow_runs", [])
-            for run in runs:   # successful runs only; titles without a version (typos, other merges) are skipped
-                v = _parse_version(f"{run.get('display_title') or ''} {run.get('head_branch') or ''}")
-                if v and (latest is None or v > latest):
-                    latest, url = v, run.get("html_url") or UPDATE_PAGE_URL
+                rel = json.load(resp)
+            latest = _parse_version(rel.get("tag_name") or "")
+            if latest is None:
+                return {"status": "error"}
+            asset = _pick_asset(rel.get("assets") or [])
+            digest = (asset or {}).get("digest") or ""
+            info = {"version": list(latest),
+                    "url": rel.get("html_url") or UPDATE_PAGE_URL,
+                    "notes": (rel.get("body") or "").strip()[:600],
+                    "asset": None if not asset else {
+                        "name": asset["name"], "url": asset["browser_download_url"],
+                        "size": int(asset.get("size") or 0),
+                        "sha256": digest[7:] if digest.startswith("sha256:") else ""}}
             fresh = True
-        if latest is None or current is None:
+        if current is None:
             return {"status": "error"}
-        return {"status": "newer" if latest > current else "current", "version": latest, "url": url, "fresh": fresh}
+        latest = tuple(info["version"])
+        return {"status": "newer" if latest > current else "current", "info": info, "fresh": fresh}
     except Exception:
         return {"status": "error"}
+
+
+def download_update(asset, dest, progress_cb=None):
+    """Download the release asset to dest and verify it (size, SHA-256 when GitHub provides it, 'MZ' header).
+    Raises on any problem; the caller deletes the partial file."""
+    total = int(asset.get("size") or 0)
+    sha = hashlib.sha256()
+    done = 0
+    req = urllib.request.Request(asset["url"], headers=_UA)
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            sha.update(chunk)
+            done += len(chunk)
+            if progress_cb:
+                progress_cb(done, total)
+    if total and done != total:
+        raise IOError("the download was incomplete")
+    want = (asset.get("sha256") or "").lower()
+    if want and sha.hexdigest().lower() != want:
+        raise IOError("the downloaded file failed its checksum")
+    with open(dest, "rb") as f:
+        if f.read(2) != b"MZ":
+            raise IOError("the downloaded file is not a Windows program")
+
+
+def build_update_script(exe, new_path, pid):
+    """Batch file that waits for this process to exit, swaps the exe (old one kept as .old) and relaunches.
+    Uses ping for delays because 'timeout' fails when there is no console. Rolls back if the swap fails."""
+    exe, new_path = str(exe), str(new_path)
+    return "\r\n".join([
+        "@echo off",
+        f'set "OLD={exe}"',
+        f'set "NEW={new_path}"',
+        'set "BAK=%OLD%.old"',
+        "set /a tries=0",
+        ":wait",
+        f'tasklist /fi "PID eq {pid}" 2>nul | find " {pid} " >nul',
+        "if errorlevel 1 goto gone",
+        "set /a tries+=1",
+        "if %tries% geq 60 exit /b 1",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto wait",
+        ":gone",
+        "ping -n 3 127.0.0.1 >nul",
+        "set /a tries=0",
+        ":swap",
+        'move /y "%OLD%" "%BAK%" >nul 2>&1',
+        "if not errorlevel 1 goto swapped",
+        "set /a tries+=1",
+        "if %tries% geq 30 exit /b 1",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto swap",
+        ":swapped",
+        'move /y "%NEW%" "%OLD%" >nul 2>&1',
+        "if not errorlevel 1 goto done",
+        'move /y "%BAK%" "%OLD%" >nul 2>&1',
+        "exit /b 1",
+        ":done",
+        f'cd /d "{Path(exe).parent}"',
+        'start "" "%OLD%"',
+        '(goto) 2>nul & del "%~f0"',
+        "",
+    ])
+
+
+def launch_update_helper(new_path):
+    """Starts the swap script detached from this process. Raises if it cannot be started."""
+    bat = Path(tempfile.gettempdir()) / "strat_data_cleaner_update.bat"
+    bat.write_text(build_update_script(sys.executable, new_path, os.getpid()), encoding="ascii", errors="replace")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the relaunched exe must unpack itself, not reuse our temp folder
+    subprocess.Popen(["cmd", "/c", str(bat)], env=env, close_fds=True, cwd=tempfile.gettempdir(),
+                     creationflags=0x08000000 | 0x00000008)   # CREATE_NO_WINDOW | DETACHED_PROCESS
+
+
+def cleanup_after_update():
+    """Remove the backup / half-finished download left behind by a previous update."""
+    if not can_self_update():
+        return
+    for suffix in (".old", ".new"):
+        try:
+            Path(sys.executable + suffix).unlink()
+        except OSError:
+            pass
 
 
 # ======================================================================
@@ -4115,12 +4227,13 @@ if __name__ == "__main__":
                                  text_color=MUTED_TEXT)
 
     # ------------------------------------------------------------------
-    # Update check: background thread -> queue -> polled on the UI thread (Tk is not thread-safe)
+    # Update check / one-click update. Background threads -> queues -> polled on the UI thread (Tk is not thread-safe)
     # ------------------------------------------------------------------
-    _update = {"q": _queue.Queue(), "url": UPDATE_PAGE_URL, "manual": False, "busy": False}
+    _update = {"q": _queue.Queue(), "dl_q": _queue.Queue(), "info": None, "manual": False,
+               "busy": False, "updating": False, "progress": (0, 0)}
     update_btn = ctk.CTkButton(footer_left, text="", height=18, corner_radius=9, border_width=0,
                                font=("Segoe UI", 10, "bold"), fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE,
-                               text_color=WHITE, command=lambda: webbrowser.open(_update["url"]))
+                               text_color=WHITE, command=lambda: on_update_click())
 
     def _poll_update(tries=0):
         try:
@@ -4137,22 +4250,27 @@ if __name__ == "__main__":
             if manual:
                 log_message("Could not check for updates (offline, or GitHub did not answer). Try again later.")
             return
+        info = result["info"]
         if result.get("fresh"):
             cfg = load_config()
-            cfg["update_check"] = {"t": time.time(), "version": list(result["version"]), "url": result["url"]}
+            cfg["update_check"] = dict(info, t=time.time())
             save_config(cfg)
-        latest_txt = "v" + ".".join(str(n) for n in result["version"])
+        latest_txt = "v" + ".".join(str(n) for n in info["version"])
         if result["status"] == "newer":
-            _update["url"] = result["url"]
-            update_btn.configure(text=f"⬆  Update available: {latest_txt}")
+            _update["info"] = info
+            update_btn.configure(text=f"⬆  Update to {latest_txt}" if (can_self_update() and info.get("asset"))
+                                 else f"⬆  Update available: {latest_txt}")
             if not update_btn.winfo_manager():
                 update_btn.pack(side="left", padx=(12, 0))
-            log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to open the download page.")
+            log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to update.")
+            first_line = next((ln.strip() for ln in (info.get("notes") or "").splitlines() if ln.strip()), "")
+            if first_line:
+                log_message(f"What's new: {first_line[:140]}")
         elif manual:
             log_message(f"Success: you are on the latest version ({APP_VERSION}).")
 
     def start_update_check(event=None, manual=False):
-        if _update["busy"]:
+        if _update["busy"] or _update["updating"]:
             return
         _update["busy"] = True
         _update["manual"] = manual
@@ -4160,6 +4278,89 @@ if __name__ == "__main__":
             log_message("Checking for updates...")
         threading.Thread(target=lambda: _update["q"].put(check_for_update(force=manual)), daemon=True).start()
         app.after(300, _poll_update)
+
+    def _finish_update_failed(reason):
+        _update["updating"] = False
+        update_btn.configure(state="normal")
+        info = _update["info"] or {}
+        latest_txt = "v" + ".".join(str(n) for n in info.get("version", (0, 0, 0)))
+        update_btn.configure(text=f"⬆  Update to {latest_txt}")
+        log_message(f"Update failed: {reason}. Your current version was not changed. "
+                    "You can download it from the release page instead.")
+        _update["fallback"] = True    # next click opens the release page
+
+    def _download_worker(asset, dest):
+        def _progress(done, total):
+            _update["progress"] = (done, total)
+        try:
+            download_update(asset, dest, _progress)
+            _update["dl_q"].put(("done", str(dest)))
+        except Exception as e:
+            try:
+                Path(dest).unlink()
+            except OSError:
+                pass
+            _update["dl_q"].put(("error", str(e) or e.__class__.__name__))
+
+    def _poll_download():
+        try:
+            kind, payload = _update["dl_q"].get_nowait()
+        except _queue.Empty:
+            done, total = _update["progress"]
+            if total:
+                update_btn.configure(text=f"Downloading...  {min(100, done * 100 // total)}%")
+            app.after(200, _poll_download)
+            return
+        if kind == "error":
+            _finish_update_failed(payload)
+            return
+        update_btn.configure(text="Installing...")
+        try:
+            launch_update_helper(payload)
+        except Exception as e:
+            try:
+                Path(payload).unlink()
+            except OSError:
+                pass
+            _finish_update_failed(f"could not start the installer ({e})")
+            return
+        log_message("Update downloaded. Restarting...")
+        app.after(400, on_close)
+
+    def on_update_click():
+        info = _update["info"]
+        if not info:
+            webbrowser.open(UPDATE_PAGE_URL)
+            return
+        asset = info.get("asset")
+        if _update["updating"]:
+            return
+        if _update.get("fallback") or not (can_self_update() and asset):
+            webbrowser.open(info.get("url") or UPDATE_PAGE_URL)   # macOS, running from source, or a failed update
+            return
+        if getattr(app, "is_processing", False):
+            log_message("Finish or cancel the current job before updating.")
+            return
+        latest_txt = "v" + ".".join(str(n) for n in info["version"])
+        if not custom_askyesno("Update available",
+                               f"Update from {APP_VERSION} to {latest_txt}?\n\nThe app will download the update, "
+                               "close, and reopen on the new version.", allow_remember=False):
+            return
+        dest = Path(sys.executable).with_name(Path(sys.executable).name + ".new")
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "ab"):
+                pass                                    # fail early if the folder is not writable
+        except OSError:
+            log_message("This app's folder is read-only, so it cannot update itself. Opening the release page instead.")
+            webbrowser.open(info.get("url") or UPDATE_PAGE_URL)
+            return
+        _update["updating"] = True
+        _update["progress"] = (0, 0)
+        update_btn.configure(state="disabled", text="Downloading...  0%")
+        log_message(f"Downloading {latest_txt}...")
+        threading.Thread(target=_download_worker, args=(asset, dest), daemon=True).start()
+        app.after(200, _poll_download)
 
     app.bind("<Control-u>", lambda e: start_update_check(manual=True))
     app.bind("<Control-U>", lambda e: start_update_check(manual=True))
@@ -4617,6 +4818,7 @@ if __name__ == "__main__":
     except Exception:
         pass
     _reveal_app()
+    cleanup_after_update()                  # delete the .old backup left by the previous update
     app.after(1500, start_update_check)   # silent: only speaks up when a newer version exists
 
     # Optional diagnostics: set STRAT_PERF_LOG=1 to log every moment the UI loop was blocked for 80 ms or more.
