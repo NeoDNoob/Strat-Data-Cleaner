@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.18.30"
+APP_VERSION = "v3.18.29"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1049,6 +1049,7 @@ def check_for_update(force=False):
             info = {"version": list(latest),
                     "url": rel.get("html_url") or UPDATE_PAGE_URL,
                     "notes": (rel.get("body") or "").strip()[:600],
+                    "asset_names": [a.get("name") for a in (rel.get("assets") or [])],
                     "asset": None if not asset else {
                         "name": asset["name"], "url": asset["browser_download_url"],
                         "size": int(asset.get("size") or 0),
@@ -1089,54 +1090,27 @@ def download_update(asset, dest, progress_cb=None):
             raise IOError("the downloaded file is not a Windows program")
 
 
-def build_update_script(exe, new_path, pid):
-    """Batch file that waits for this process to exit, swaps the exe (old one kept as .old) and relaunches.
-    Uses ping for delays because 'timeout' fails when there is no console. Rolls back if the swap fails."""
-    exe, new_path = str(exe), str(new_path)
-    return "\r\n".join([
-        "@echo off",
-        f'set "OLD={exe}"',
-        f'set "NEW={new_path}"',
-        'set "BAK=%OLD%.old"',
-        "set /a tries=0",
-        ":wait",
-        f'tasklist /fi "PID eq {pid}" 2>nul | find " {pid} " >nul',
-        "if errorlevel 1 goto gone",
-        "set /a tries+=1",
-        "if %tries% geq 60 exit /b 1",
-        "ping -n 2 127.0.0.1 >nul",
-        "goto wait",
-        ":gone",
-        "ping -n 3 127.0.0.1 >nul",
-        "set /a tries=0",
-        ":swap",
-        'move /y "%OLD%" "%BAK%" >nul 2>&1',
-        "if not errorlevel 1 goto swapped",
-        "set /a tries+=1",
-        "if %tries% geq 30 exit /b 1",
-        "ping -n 2 127.0.0.1 >nul",
-        "goto swap",
-        ":swapped",
-        'move /y "%NEW%" "%OLD%" >nul 2>&1',
-        "if not errorlevel 1 goto done",
-        'move /y "%BAK%" "%OLD%" >nul 2>&1',
-        "exit /b 1",
-        ":done",
-        f'cd /d "{Path(exe).parent}"',
-        'start "" "%OLD%"',
-        '(goto) 2>nul & del "%~f0"',
-        "",
-    ])
+def install_downloaded_update(new_path, exe=None):
+    """Swap the downloaded file in place of the running exe. Windows allows renaming a running exe (but not
+    overwriting or deleting it), so: current exe -> .old, downloaded file -> current exe name.
+    Rolls back and raises if anything fails, so the user is never left without a working app."""
+    exe = Path(exe or sys.executable)
+    bak = exe.with_name(exe.name + ".old")
+    os.replace(exe, bak)                      # also replaces an older .old backup
+    try:
+        os.replace(new_path, exe)
+    except Exception:
+        os.replace(bak, exe)                  # put the original back
+        raise
 
 
-def launch_update_helper(new_path):
-    """Starts the swap script detached from this process. Raises if it cannot be started."""
-    bat = Path(tempfile.gettempdir()) / "strat_data_cleaner_update.bat"
-    bat.write_text(build_update_script(sys.executable, new_path, os.getpid()), encoding="ascii", errors="replace")
+def relaunch_app(exe=None):
+    """Start the (new) exe as a separate process. Raises if it cannot be started."""
+    exe = str(exe or sys.executable)
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the relaunched exe must unpack itself, not reuse our temp folder
-    subprocess.Popen(["cmd", "/c", str(bat)], env=env, close_fds=True, cwd=tempfile.gettempdir(),
-                     creationflags=0x08000000 | 0x00000008)   # CREATE_NO_WINDOW | DETACHED_PROCESS
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the new exe must unpack itself, not reuse our temp folder
+    subprocess.Popen([exe], env=env, cwd=str(Path(exe).parent), close_fds=True,
+                     creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 
 
 def cleanup_after_update():
@@ -4316,15 +4290,23 @@ if __name__ == "__main__":
             return
         update_btn.configure(text="Installing...")
         try:
-            launch_update_helper(payload)
+            install_downloaded_update(payload)
         except Exception as e:
             try:
                 Path(payload).unlink()
             except OSError:
                 pass
-            _finish_update_failed(f"could not start the installer ({e})")
+            _finish_update_failed(f"could not replace the program file ({e})")
             return
-        log_message("Update downloaded. Restarting...")
+        log_message("Update installed. Restarting...")
+        try:
+            relaunch_app()
+        except Exception as e:
+            _update["updating"] = False
+            update_btn.configure(text="Restart the app", state="disabled")
+            log_message(f"The update is installed, but the app could not restart itself ({e}). "
+                        "Please close this window and open the app again.")
+            return
         app.after(400, on_close)
 
     def on_update_click():
@@ -4336,6 +4318,14 @@ if __name__ == "__main__":
         if _update["updating"]:
             return
         if _update.get("fallback") or not (can_self_update() and asset):
+            if not _update.get("fallback"):       # say why, so this is never a mystery
+                if not can_self_update():
+                    log_message("Opening the release page: automatic updating only works in the packaged Windows app "
+                                "(not when running from Python source).")
+                else:
+                    names = ", ".join(info.get("asset_names") or []) or "none"
+                    log_message("Opening the release page: no Windows .exe file was found on that release "
+                                f"(files found: {names}). Attach the .exe itself, not a .zip.")
             webbrowser.open(info.get("url") or UPDATE_PAGE_URL)   # macOS, running from source, or a failed update
             return
         if getattr(app, "is_processing", False):
