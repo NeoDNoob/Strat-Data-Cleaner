@@ -1208,6 +1208,45 @@ def _pick_asset(assets):
     return exes[0] if len(exes) == 1 else None
 
 
+def _ssl_context():
+    """TLS settings for the update check. Python from python.org (and apps frozen from it) on macOS ships without root
+    certificates, so every HTTPS call fails with CERTIFICATE_VERIFY_FAILED, while Windows uses its own certificate
+    store and just works. certifi's bundle fixes that; without certifi the normal system defaults are used."""
+    import ssl
+    try:
+        import importlib
+        certifi = importlib.import_module("certifi")
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _fetch_json_with_curl(url):
+    """Last resort on macOS/Linux: the system curl uses the operating system's certificate store."""
+    out = subprocess.run(
+        ["curl", "-fsSL", "--max-time", str(UPDATE_TIMEOUT_S), "-A", _UA["User-Agent"],
+         "-H", "Accept: application/vnd.github+json", url],
+        capture_output=True, timeout=UPDATE_TIMEOUT_S + 5, check=True)
+    return json.loads(out.stdout.decode("utf-8"))
+
+
+def _explain_net_error(exc):
+    """A short, plain reason for the log, so 'it does not work' stops being a guess."""
+    text = f"{type(exc).__name__}: {exc}"
+    if "CERTIFICATE_VERIFY_FAILED" in text or "SSL" in text.upper():
+        return "this computer could not verify GitHub's security certificate"
+    code = getattr(exc, "code", None)
+    if code in (403, 429):
+        return "GitHub is limiting requests from this network right now"
+    if code:
+        return f"GitHub answered with error {code}"
+    if "timed out" in text.lower():
+        return "GitHub took too long to answer"
+    if isinstance(exc, OSError):
+        return "no connection to GitHub"
+    return type(exc).__name__
+
+
 def can_self_update():
     """Only the packaged Windows exe can replace itself; everything else just opens the release page."""
     return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
@@ -1225,8 +1264,19 @@ def check_for_update(force=False):
             info, fresh = cache, False
         else:
             req = urllib.request.Request(UPDATE_API_URL, headers={**_UA, "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S) as resp:
-                rel = json.load(resp)
+            try:
+                with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S, context=_ssl_context()) as resp:
+                    rel = json.load(resp)
+            except Exception as first:
+                update_trace(f"update check failed: {type(first).__name__}: {first}")
+                if sys.platform == "win32":
+                    raise
+                try:                                   # macOS/Linux: retry through the system curl
+                    rel = _fetch_json_with_curl(UPDATE_API_URL)
+                    update_trace("update check worked through curl")
+                except Exception as second:
+                    update_trace(f"curl fallback failed: {type(second).__name__}: {second}")
+                    raise first
             latest = _parse_version(rel.get("tag_name") or "")
             if latest is None:
                 return {"status": "error"}
@@ -1245,8 +1295,9 @@ def check_for_update(force=False):
             return {"status": "error"}
         latest = tuple(info["version"])
         return {"status": "newer" if latest > current else "current", "info": info, "fresh": fresh}
-    except Exception:
-        return {"status": "error"}
+    except Exception as exc:
+        update_trace(f"update check error: {type(exc).__name__}: {exc}")
+        return {"status": "error", "reason": _explain_net_error(exc)}
 
 
 def download_update(asset, dest, progress_cb=None):
@@ -1256,7 +1307,7 @@ def download_update(asset, dest, progress_cb=None):
     sha = hashlib.sha256()
     done = 0
     req = urllib.request.Request(asset["url"], headers=_UA)
-    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
+    with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp, open(dest, "wb") as f:
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -4463,7 +4514,8 @@ if __name__ == "__main__":
         manual = _update["manual"]
         if result["status"] == "error":
             if manual:
-                log_message("Could not check for updates (offline, or GitHub did not answer). Try again later.")
+                why = result.get("reason") or "offline, or GitHub did not answer"
+                log_message(f"Could not check for updates ({why}). Try again later.")
             return
         info = result["info"]
         if result.get("fresh"):
