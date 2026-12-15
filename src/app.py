@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.18.32"
+APP_VERSION = "v3.19.32"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -402,6 +402,21 @@ def render_gradient(w, h, stops, radius, bg, border=None, border_w=1, sheen=0.0)
     return photo
 
 
+def render_flow_frame(big, w, h, offset, radius, bg, border=None, border_w=1, sheen=0.0):
+    """One frame of a flowing gradient: a w-wide window cut out of a pre-rendered, seamlessly looping strip."""
+    w, h = max(int(w), 2), max(int(h), 2)
+    grad = big.crop((offset, 0, offset + w, h))
+    if sheen > 0:
+        grad.paste((255, 255, 255), (0, 0), _sheen_ramp(round(sheen, 3)).resize((w, h), Image.BILINEAR))
+    img = Image.new("RGB", (w, h), _hex_to_rgb(bg))
+    if border:
+        img.paste(_hex_to_rgb(border), (0, 0), _rounded_mask(w, h, radius, 0))
+        img.paste(grad, (0, 0), _rounded_mask(w, h, radius, border_w))
+    else:
+        img.paste(grad, (0, 0), _rounded_mask(w, h, radius, 0))
+    return ImageTk.PhotoImage(img)
+
+
 # ======================================================================
 # Custom widgets
 # ======================================================================
@@ -413,12 +428,15 @@ class GradientButton(tk.Canvas):
     """
 
     _OWN_KEYS = ("text", "fg_color", "hover_color", "border_color", "text_color",
-                 "gradient_to", "command", "state", "font", "corner_radius")
+                 "gradient_to", "command", "state", "font", "corner_radius", "hover_flow")
+
+    _FLOW_PERIOD = 2.6    # seconds for the colours to travel one full loop while hovering
+    _FLOW_FRAMES = 48     # the loop is quantised to this many cached frames
 
     def __init__(self, master, text="", font=("Segoe UI", 12, "bold"), fg_color=ACCENT_ORANGE,
                  hover_color=HOVER_ORANGE, border_color=None, text_color=WHITE, gradient_to=None,
                  corner_radius=10, width=100, height=44, command=None, state="normal",
-                 bg=NAVY_BLUE, **_ignored):
+                 bg=NAVY_BLUE, hover_flow=False, **_ignored):
         scale = widget_scale(master)
         super().__init__(master, width=int(width * scale), height=int(height * scale), bg=bg,
                          highlightthickness=0, bd=0, takefocus=1,
@@ -450,6 +468,13 @@ class GradientButton(tk.Canvas):
         self._gb_cap_items = None
         self._gb_cap_key = None
         self._gb_cap_ok = True
+        self._gb_flow = bool(hover_flow)   # when True, the gradient flows (like RGB lighting) while hovered
+        self._gb_flow_run = False
+        self._gb_flow_job = None
+        self._gb_flow_t0 = 0.0
+        self._gb_flow_idx = 0
+        self._gb_flow_big = None           # (key, looping strip image)
+        self._gb_flow_frames = {}          # frames drawn this hover, freed when the effect stops
 
         self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", lambda e: self._set_flag("_gb_hover", True))
@@ -467,7 +492,7 @@ class GradientButton(tk.Canvas):
         mapping = {"text": "_gb_text", "fg_color": "_gb_fg", "hover_color": "_gb_hover_color",
                    "border_color": "_gb_border", "text_color": "_gb_text_color",
                    "gradient_to": "_gb_gradient_to", "command": "_gb_command",
-                   "font": "_gb_font", "corner_radius": "_gb_radius"}
+                   "font": "_gb_font", "corner_radius": "_gb_radius", "hover_flow": "_gb_flow"}
         for key, attr in mapping.items():
             if key in kw:
                 setattr(self, attr, kw.pop(key))
@@ -550,6 +575,8 @@ class GradientButton(tk.Canvas):
         if also_unpress:
             self._gb_pressed = False
         if name == "_gb_hover":
+            if value:
+                self._flow_start()
             self._tween_hover()
         else:
             self._schedule(immediate=True)
@@ -598,8 +625,12 @@ class GradientButton(tk.Canvas):
         st = self._style()
         scale = widget_scale(self)
         radius = min(int(round(self._gb_radius * scale)), h // 2)
-        photo = render_gradient(w, h, st["stops"], radius, self._gb_bg, st["border"],
-                                max(1, int(round(scale))), st["sheen"])
+        photo = None
+        if self._gb_flow_run and self._gb_state == "normal" and not self._gb_pressed:
+            photo = self._flow_photo(w, h, st, radius, scale)
+        if photo is None:
+            photo = render_gradient(w, h, st["stops"], radius, self._gb_bg, st["border"],
+                                    max(1, int(round(scale))), st["sheen"])
         self._gb_photo = photo
         if self._gb_img is None:
             self._gb_img = self.create_image(0, 0, image=photo, anchor="nw")
@@ -628,6 +659,80 @@ class GradientButton(tk.Canvas):
                 self._schedule(immediate=True)
 
         animate(self._gb_key, duration, step)
+
+    # ---- hover flow (animated gradient) ----
+    def _flow_start(self):
+        """Starts the flowing gradient when the pointer enters (only once the window's motion is on)."""
+        if not self._gb_flow or not _motion["on"] or self._gb_state != "normal" or self._gb_flow_run:
+            return
+        self._gb_flow_run = True
+        self._gb_flow_t0 = time.perf_counter()
+        self._gb_flow_idx = 0
+        self._flow_tick()
+
+    def _flow_stop(self):
+        self._gb_flow_run = False
+        if self._gb_flow_job is not None:
+            try:
+                self.after_cancel(self._gb_flow_job)
+            except Exception:
+                pass
+            self._gb_flow_job = None
+        self._gb_flow_frames.clear()       # free the cached frames
+        self._gb_flow_big = None
+        self._schedule(immediate=True)     # back to the normal static look
+
+    def _flow_tick(self):
+        self._gb_flow_job = None
+        if not self._gb_flow_run:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            # keep flowing while hovered, and through the fade-out after the pointer leaves
+            if self._gb_state != "normal" or (not self._gb_hover and self._gb_lvl <= 0.0):
+                self._flow_stop()
+                return
+            try:
+                minimized = self.winfo_toplevel().state() == "iconic"
+            except Exception:
+                minimized = False
+            if not minimized and not self._gb_pressed:
+                phase = ((time.perf_counter() - self._gb_flow_t0) / self._FLOW_PERIOD) % 1.0
+                idx = int(phase * self._FLOW_FRAMES)
+                if idx != self._gb_flow_idx:
+                    self._gb_flow_idx = idx
+                    self._redraw()
+            self._gb_flow_job = self.after(33, self._flow_tick)
+        except Exception:
+            self._gb_flow_run = False
+
+    def _flow_photo(self, w, h, st, radius, scale):
+        """The current frame of the flowing gradient, built only from this button's own colours."""
+        fg, hv = self._gb_fg, self._gb_hover_color
+        lvl = self._gb_lvl                                   # fades the effect in and out with the hover
+        light = _mix(hv, "#FFFFFF", 0.30)
+        palette = [_mix(fg, c, lvl) for c in (fg, hv, light, hv, fg)]   # first == last, so the loop is seamless
+        loop = max(int(w * 1.5), w + 2)
+        bkey = (w, h, tuple(palette))
+        if self._gb_flow_big is None or self._gb_flow_big[0] != bkey:
+            strip = _gradient_strip(palette).resize((loop, h), Image.BILINEAR)
+            big = Image.new("RGB", (loop * 2, h))
+            big.paste(strip, (0, 0))
+            big.paste(strip, (loop, 0))
+            self._gb_flow_big = (bkey, big)
+            self._gb_flow_frames.clear()
+        idx = self._gb_flow_idx
+        fkey = (idx, bkey, radius, st["border"])
+        photo = self._gb_flow_frames.get(fkey)
+        if photo is None:
+            offset = int((1.0 - idx / self._FLOW_FRAMES) * loop) % loop   # colours travel left to right
+            photo = render_flow_frame(self._gb_flow_big[1], w, h, offset, radius, self._gb_bg, st["border"],
+                                      max(1, int(round(scale))), 0.07)
+            if len(self._gb_flow_frames) > 160:
+                self._gb_flow_frames.clear()
+            self._gb_flow_frames[fkey] = photo
+        return photo
 
     def pulse(self):
         """A brief brighten that fades back; used when a button becomes available."""
@@ -751,7 +856,81 @@ class HeaderBanner(tk.Canvas):
         self._hb_items = None
         self._hb_font_key = None
         self._hb_fonts = None
+        self._hb_chars = None          # one canvas item per subtitle letter, so a shimmer can sweep across them
+        self._hb_lift = 1.0
+        self._hb_shimmer_on = False
+        self._hb_shimmer_job = None
+        self._hb_shimmer_t0 = 0.0
+        self._hb_shimmer_busy = False
         self.bind("<Configure>", self._on_configure)
+
+    # ---- subtitle shimmer ----
+    _SHIMMER_SWEEP = 1.5    # seconds for one pass of light across the subtitle
+    _SHIMMER_PAUSE = 4.0    # seconds of rest between passes
+    _SHIMMER_BAND = 0.13    # width of the bright band, as a fraction of the text
+
+    def start_shimmer(self):
+        """Begins the periodic shimmer on the subtitle (called once the window has been revealed)."""
+        if self._hb_shimmer_on:
+            return
+        self._hb_shimmer_on = True
+        self._hb_shimmer_t0 = time.perf_counter() + 0.5   # first pass shortly after the window appears
+        self._shimmer_tick()
+
+    def _shimmer_tick(self):
+        self._hb_shimmer_job = None
+        try:
+            if not self.winfo_exists():
+                return
+            try:
+                minimized = self.winfo_toplevel().state() == "iconic"
+            except Exception:
+                minimized = False
+            active = False
+            chars = self._hb_chars
+            if chars and not minimized:
+                cycle = self._SHIMMER_SWEEP + self._SHIMMER_PAUSE
+                t = (time.perf_counter() - self._hb_shimmer_t0) % cycle
+                if t < self._SHIMMER_SWEEP:
+                    active = True
+                    p = t / self._SHIMMER_SWEEP
+                    p = p * p * (3 - 2 * p)                                   # ease in and out
+                    band = self._SHIMMER_BAND
+                    center = -band + (1.0 + 2 * band) * p
+                    last = max(1, len(self._hb_subtitle) - 1)
+                    for rec in chars:
+                        i, item, x, y, prev = rec
+                        k = max(0.0, 1.0 - abs(i / last - center) / band)
+                        k = k * k * (3 - 2 * k)
+                        if k == 0.0 and prev == 0.0:
+                            continue
+                        rec[4] = k
+                        self.itemconfigure(item, fill=_mix(HEADER_SUBTITLE, "#FFFFFF", k))
+                        self.coords(item, x, y - self._hb_lift * k)
+                    self._hb_shimmer_busy = True
+            if not active and self._hb_shimmer_busy and chars:
+                for rec in chars:                                              # settle back to the resting look
+                    rec[4] = 0.0
+                    self.itemconfigure(rec[1], fill=HEADER_SUBTITLE)
+                    self.coords(rec[1], rec[2], rec[3])
+                self._hb_shimmer_busy = False
+            self._hb_shimmer_job = self.after(33 if active else 250, self._shimmer_tick)
+        except Exception:
+            pass
+
+    def _layout_subtitle(self, font, pos, anchor, scale):
+        """Places the subtitle letter by letter, at the same spot a single text item would occupy."""
+        text = self._hb_subtitle
+        x0 = pos[0] - font.measure(text) if anchor == "e" else pos[0]
+        if self._hb_chars is None:
+            self._hb_chars = [[i, self.create_text(0, 0, text=ch, anchor="w", fill=HEADER_SUBTITLE, font=font), 0.0, 0.0, 0.0]
+                              for i, ch in enumerate(text) if not ch.isspace()]
+        for rec in self._hb_chars:
+            x = x0 + font.measure(text[:rec[0]])
+            rec[2], rec[3], rec[4] = x, pos[1], 0.0
+            self.itemconfigure(rec[1], font=font, fill=HEADER_SUBTITLE)
+            self.coords(rec[1], x, pos[1])
+        self._hb_lift = max(1.0, 1.6 * scale)
 
     def set_heights(self, side, stacked):
         self._hb_heights = (side, stacked)
@@ -821,19 +1000,16 @@ class HeaderBanner(tk.Canvas):
             img = self.create_image(0, 0, image=photo, anchor="nw")
             tag = self.create_image(gap, h / 2, image=icon, anchor="w")
             title = self.create_text(*t_pos, text=self._hb_title, anchor="w", fill=WHITE, font=title_font)
-            sub = self.create_text(*s_pos, text=self._hb_subtitle, anchor=s_anchor, fill=HEADER_SUBTITLE, font=sub_font)
-            self._hb_items = (img, tag, title, sub)
+            self._hb_items = (img, tag, title)
         else:
-            img, tag, title, sub = self._hb_items
+            img, tag, title = self._hb_items
             self.itemconfigure(img, image=photo)
             self.itemconfigure(tag, image=icon)
             if fonts_changed:
                 self.itemconfigure(title, font=title_font)
-                self.itemconfigure(sub, font=sub_font)
-            self.itemconfigure(sub, anchor=s_anchor)
             self.coords(tag, gap, h / 2)
             self.coords(title, *t_pos)
-            self.coords(sub, *s_pos)
+        self._layout_subtitle(sub_font, s_pos, s_anchor, s)
 
         if height_changed and self._hb_cb:
             self._hb_cb()
@@ -1772,7 +1948,9 @@ def refresh_steps():
             elif getattr(app, "pair_msg", None):
                 hint, hint_color = "The two files don't match — see the Activity Log", WARNING_COLOR
             else:
-                hint, hint_color = "Checking the two files…", MUTED_TEXT
+                hint, hint_color = "Checking the two files…", INFO_COLOR
+        elif getattr(app, "file_modules", None) is _PENDING_CHECK:
+            hint, hint_color = "Checking which cleaners fit…", INFO_COLOR
         else:
             hint, hint_color = "Pick the cleaner that fits your file", INFO_COLOR
 
@@ -2112,7 +2290,7 @@ def _finish_common():
         animation_job = None
     set_cleaners_enabled(True)
     upload_btn.configure(state="normal")
-    cancel_btn.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED)
+    cancel_btn.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED, hover_flow=True)
     _reset_cancel_slot()
     if getattr(app, "selected_path", None):
         clear_btn.configure(state="normal")
@@ -2751,27 +2929,38 @@ def _pending_store_rows(rows):
     return False
 
 
-def _sniff_file(path):
+def _sniff_file(path, on_step=None):
     """(kind, modules) from the first rows only. kind: 'meta', 'retail', 'other' (readable, neither) or 'unreadable'.
     modules: the single-file cleaners this file's columns fit, or None when the columns cannot be checked.
     Runs in a thread."""
     ext = Path(path).suffix.lower()
+
+    def step(text):                       # tells the UI what is being read right now
+        if on_step:
+            on_step(text)
+
     try:
         if ext in (".csv", ".txt"):
+            step("Reading the column headers…")
             with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
                 rows = [re.split(r"[,\t;|]", f.readline().replace('"', "")) for _ in range(_SNIFF_ROWS)]
             return (_kind_of_rows(rows[:15]) or "other"), _modules_of_rows(rows)
         if ext in (".xlsx", ".xlsm"):
             import openpyxl
+            step("Opening the workbook…")
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
                 kind, modules, names, store_like = None, set(), set(), False
-                for ws in wb.worksheets:
+                n_sheets = len(wb.worksheets)
+                for i, ws in enumerate(wb.worksheets, 1):
+                    title = ws.title if len(ws.title) <= 24 else ws.title[:23] + "…"
+                    step(f"Reading sheet {i} of {n_sheets}: {title}" if n_sheets > 1 else "Reading the column headers…")
                     rows = list(ws.iter_rows(min_row=1, max_row=_SNIFF_ROWS, values_only=True))
                     kind = kind or _kind_of_rows(rows[:15])
                     modules |= _modules_of_rows(rows)
                     names.add(ws.title.strip().lower())
                     store_like = store_like or _pending_store_rows(rows)
+                step("Matching the columns to the cleaners…")
                 if store_like and names & _PENDING_SUPPORT_SHEETS:
                     modules.add("pending_monitoring_cleaner")
                 return (kind or "other"), modules
@@ -2885,11 +3074,17 @@ def _start_file_check(paths):
     """Recognises the loaded file(s) by their columns, off the UI thread, then applies the result."""
     token = object()
     app._check_token = token
-    box = {"res": None}
+    box = {"res": None, "step": None}
+    t0 = time.perf_counter()
+    ticks = {"n": 0}
 
     def work():
         try:
-            box["res"] = [_sniff_file(p) for p in paths]
+            res = []
+            for i, p in enumerate(paths, 1):
+                prefix = f"File {i} of {len(paths)}: " if len(paths) > 1 else ""
+                res.append(_sniff_file(p, lambda t, pre=prefix: box.__setitem__("step", pre + t)))
+            box["res"] = res
         except Exception:
             box["res"] = [("unreadable", None)] * len(paths)
 
@@ -2899,8 +3094,18 @@ def _start_file_check(paths):
         if getattr(app, "_check_token", None) is not token:
             return
         if box["res"] is None:
+            n = ticks["n"]
+            ticks["n"] += 1
+            if n % 3 == 0:                                   # refresh the message about every 300 ms
+                text = (box["step"] or "Reading the file…").rstrip("…")
+                text += "." * (1 + (n // 3) % 3)             # moving dots show the app is still working
+                if time.perf_counter() - t0 > 4:
+                    text += "  Large files take a little longer."
+                set_banner(text, INFO_COLOR)
             app.after(100, poll)
             return
+        set_progress("idle")                                 # the bar sweeps only while the columns are being read
+        set_title(None)
         _apply_file_check(paths, [r[0] for r in box["res"]], [r[1] for r in box["res"]])
 
     app.after(100, poll)
@@ -2930,9 +3135,10 @@ def _apply_file_check(paths, kinds, modules=None):
             names = [c["label"] for c in singles if c["module"] in mods]
             if len(names) < len(singles):
                 log_message("Columns recognised. Available cleaners: " + ", ".join(names))
-                set_banner("File ready — only the cleaners that fit its columns are enabled.", MUTED_TEXT)
+                set_banner(f"Columns checked — {len(names)} of {len(singles)} cleaners fit this file and are enabled.",
+                           MUTED_TEXT)
             else:
-                set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
+                set_banner("Columns checked — every cleaner fits this file. Choose one in step 2.", MUTED_TEXT)
         set_cleaners_enabled(True, stagger=True)
         refresh_steps()
         schedule_layout()
@@ -2980,11 +3186,15 @@ def process_selected_file(filenames):
     set_progress("idle")
     set_title(None)
     if len(paths) == 1:
-        set_banner("Checking the file's columns…", MUTED_TEXT)
+        set_banner("Reading the file…", INFO_COLOR)
         log_message(f"Retail file loaded: {short}")
+        log_message("Reading the column headers to see which cleaners fit this file…")
     else:
-        set_banner("Checking the two files…", MUTED_TEXT)
+        set_banner("Reading the two files…", INFO_COLOR)
         log_message(f"Two files selected: {short}  +  {Path(paths[1]).name}")
+        log_message("Reading the column headers of both files…")
+    set_progress("running")        # indeterminate bar: something is happening
+    set_title("Checking file…")
     _start_file_check(paths)
     refresh_steps()
     schedule_layout()  # the file name may wrap onto a new line
@@ -3925,7 +4135,7 @@ if __name__ == "__main__":
 
     upload_btn = GradientButton(upload_card, text="Browse File", font=("Segoe UI", 12, "bold"),
                                 fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE, gradient_to=ACCENT_GRADIENT_END,
-                                text_color=WHITE, corner_radius=8, width=132, height=42, command=upload_file, bg=CARD_BG)
+                                text_color=WHITE, corner_radius=8, width=132, height=42, command=upload_file,hover_flow=True, bg=CARD_BG)
     upload_btn.grid(row=0, column=0, padx=px(14), pady=px(14))
 
     file_label = ctk.CTkLabel(upload_card, text=FILE_PLACEHOLDER, font=("Segoe UI", 11),
@@ -3994,6 +4204,7 @@ if __name__ == "__main__":
         "corner_radius": 10,
         "height": 48,
         "bg": NAVY_BLUE,
+        "hover_flow": True,      # gradient flows like RGB lighting while the pointer is over the button
     }
     _splash_step("Rendering buttons…", 0.50)
     cadence_btn = GradientButton(btn_frame, text="Cadence Cleaner", fg_color=CADENCE_COLOR, hover_color=CADENCE_HOVER,
@@ -4100,13 +4311,13 @@ if __name__ == "__main__":
 
     open_output_btn = GradientButton(output_frame, text="Open Cleaned File", font=("Segoe UI", 11, "bold"),
                                      fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER, gradient_to=OPEN_BTN_GRADIENT_END,
-                                     text_color=WHITE, corner_radius=8, height=40, state="disabled",
+                                     text_color=WHITE, corner_radius=8, height=40, hover_flow=True,state="disabled",
                                      command=open_cleaned_file, bg=NAVY_BLUE)
     open_output_btn.grid(row=0, column=0, sticky="ew", padx=(0, px(6)))
 
     open_folder_btn = GradientButton(output_frame, text="Open Destination Folder", font=("Segoe UI", 11, "bold"),
                                      fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER, gradient_to=OPEN_BTN_GRADIENT_END,
-                                     text_color=WHITE, corner_radius=8, height=40,
+                                     text_color=WHITE, corner_radius=8, height=40, hover_flow=True,
                                      command=open_destination_folder, bg=NAVY_BLUE)
     open_folder_btn.grid(row=0, column=1, sticky="ew", padx=(px(6), 0))
 
@@ -4735,6 +4946,7 @@ if __name__ == "__main__":
                 splash.close()
             _clear_topmost()
             app.after(400, lambda: _motion.update(on=True))   # state changes animate from here on
+            app.after(400, header_banner.start_shimmer)       # subtitle shimmer starts with the rest of the motion
             app.after(600, _clear_topmost)                    # once more after Windows has settled the z-order
 
         if FADE_IN_MS <= 0:
