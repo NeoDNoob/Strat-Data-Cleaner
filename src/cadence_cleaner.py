@@ -129,6 +129,8 @@ STORE_NAME_OVERRIDES = {
     "UG VERTISNORTH": "UG VERTIS NORTH",
     "ZENITH GLORIETTA 4": "ZENITH GLORIETTA",
     "ZENITH SHANGRILA": "ZENITH SHANGRI-LA",
+    "RINGCONN SM BAGUIO": "RINGCONN SM CITY BAGUIO",
+    "ECOFLOW SM BAGUIO": "ECOFLOW SM CITY BAGUIO",
 }
 
 DIRECT_STORES = ["ECOFLOW", "OURA", "RAPTOR","RAP", "INSTA360"]
@@ -269,8 +271,8 @@ def format_date_columns(ws) -> None:
     headers = [cell.value for cell in ws[1]]
     for col_idx, name in enumerate(headers, start=1):
         if name == "RCPT_DATE":
-            for row_idx in range(2, ws.max_row + 1):
-                ws.cell(row=row_idx, column=col_idx).number_format = DATE_DISPLAY_FORMAT
+            for (cell,) in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx):
+                cell.number_format = DATE_DISPLAY_FORMAT
 
 
 def dates_for_excel(frame: pd.DataFrame) -> pd.DataFrame:
@@ -552,20 +554,8 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     mask_zz = brand == "ZZ"
     if mask_zz.any():
         has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
-        if "EXT_PRICE_W_TAX" in df.columns:
-            zero_price = df["EXT_PRICE_W_TAX"].fillna(0) == 0
-            to_remove_mask = mask_zz & has_paper_bag & zero_price
-            if to_remove_mask.any():
-                removed_rows = df[to_remove_mask].copy()
-                removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag with Zero Price"
-                audit_log.append(removed_rows)
-                df = df[~to_remove_mask].reset_index(drop=True)
 
-            brand = df["BRAND"].fillna("").astype(str).str.strip()
-            long_desc = df["LONG_DESCRIPTION"].fillna("").astype(str)
-            mask_zz = brand == "ZZ"
-            has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
-
+        # Paper Bag rows are kept here; remove_zz_paper_bags() removes them at the very end of the run
         mask_rename = mask_zz & ~has_paper_bag
         if mask_rename.any():
             def get_first_word(desc: str) -> str:
@@ -573,6 +563,24 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
                 return words[0].capitalize() if words else "ZZ"
             df.loc[mask_rename, "BRAND"] = long_desc[mask_rename].apply(get_first_word)
     return df
+
+def remove_zz_paper_bags(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """
+    Final ZZ step. Runs once every other ZZ / interest / pairing / roll-up step is finished: any row that is
+    still brand ZZ and tagged Paper Bag is removed (whatever its price) and logged in the audit sheet.
+    """
+    if "BRAND" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
+        return df
+    is_zz = df["BRAND"].fillna("").astype(str).str.strip().str.upper().eq("ZZ")
+    has_paper_bag = df["LONG_DESCRIPTION"].fillna("").astype(str).str.contains("Paper Bag", case=False, na=False)
+    mask = is_zz & has_paper_bag
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
 
 PAIR_LATE_ENABLED = True        # second pass: match a leftover return to an EARLIER sale outside the normal window
 PAIR_LATE_MAX_DAYS = 366        # max days between the sale and the late return (None = no limit)
@@ -1155,6 +1163,9 @@ def process_cadence(input_file_path, progress=None):
     rows_before_rollup = len(df)
     df = roll_up_accessories(df, "EXT_PRICE_W_TAX")
     accessory_rows_merged = rows_before_rollup - len(df)
+
+    say("Removing ZZ Paper Bag lines…")
+    df = remove_zz_paper_bags(df, audit_log)
     say("Assigning channel, brand and tags…")
     df["STORE_NAME"] = standardize_store_names(clean_text(df["STORE_NAME"]))
     unmapped_stores = sorted(s for s in df["STORE_NAME"].unique() if s and s not in set(STANDARD_STORE_NAMES))
@@ -1199,22 +1210,22 @@ def process_cadence(input_file_path, progress=None):
         else:
             pd.DataFrame(columns=["REMOVAL_REASON", "NOTE"]).to_excel(writer, sheet_name="Removal Audit Log", index=False)
 
-    say("Formatting workbook…")
-    wb = openpyxl.load_workbook(output_file)
-    ws_main = wb["Cleaned Cadence Data"]
-    table_range = f"A1:{openpyxl.utils.get_column_letter(ws_main.max_column)}{ws_main.max_row}"
-    tab_main = Table(displayName="CadenceCleanTable", ref=table_range)
-    tab_main.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
-    ws_main.add_table(tab_main)
+        # Format the sheets in place while the workbook is still open: no second load and no second save of the file.
+        say("Formatting workbook…")
+        ws_main = writer.sheets["Cleaned Cadence Data"]
+        table_range = f"A1:{openpyxl.utils.get_column_letter(ws_main.max_column)}{ws_main.max_row}"
+        tab_main = Table(displayName="CadenceCleanTable", ref=table_range)
+        tab_main.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+        ws_main.add_table(tab_main)
 
-    ws_audit = wb["Removal Audit Log"]
-    audit_table_range = f"A1:{openpyxl.utils.get_column_letter(ws_audit.max_column)}{ws_audit.max_row}"
-    tab_audit = Table(displayName="RemovalAuditTable", ref=audit_table_range)
-    tab_audit.tableStyleInfo = TableStyleInfo(name="TableStyleMedium7", showRowStripes=True)
-    ws_audit.add_table(tab_audit)
+        ws_audit = writer.sheets["Removal Audit Log"]
+        audit_table_range = f"A1:{openpyxl.utils.get_column_letter(ws_audit.max_column)}{ws_audit.max_row}"
+        tab_audit = Table(displayName="RemovalAuditTable", ref=audit_table_range)
+        tab_audit.tableStyleInfo = TableStyleInfo(name="TableStyleMedium7", showRowStripes=True)
+        ws_audit.add_table(tab_audit)
 
-    format_date_columns(ws_main)
-    format_date_columns(ws_audit)
-    wb.save(output_file)
+        format_date_columns(ws_main)
+        format_date_columns(ws_audit)
+        say("Saving workbook…")
     stats = _build_run_stats(rows_in, len(df), audit_df, unmapped_stores, accessory_rows_merged)
     return len(df), str(output_file), stats

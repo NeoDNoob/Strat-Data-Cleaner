@@ -72,10 +72,12 @@ COLUMNS_TO_REMOVE = [
 ]
 
 # THE TRIMMED OUTPUT: the main sheet holds only these columns, in this order (a column the file lacks is skipped).
+# Date columns by mode -- Regular: MONTH_NAME, MONTH_NO, WEEK_NO, QUARTER_YEAR. MoM: DATE_RANGE, MONTH_NO.
+# WoW: WEEK_NO only. (The ones a mode does not use are never created, so they are skipped here.)
 # CUSTOMER_NAME, STORE_CODE, ADDRESS_1, DESCRIPTION_1, TENDER_TYPE and GENERAL_NOTES are still used while cleaning
 # (pairing, interest matching) and stay visible in the Removal Audit Log, but are left out of the cleaned sheet.
 OUTPUT_COLUMNS = [
-    "CHANNEL", "STORE_NAME", "STORE_TYPE","CUSTOMER_NAME", "RCPT_DATE", "MONTH_NAME", "MONTH_NO", "WEEK_NO", "QUARTER_YEAR",
+    "CHANNEL", "STORE_NAME", "STORE_TYPE","CUSTOMER_NAME", "RCPT_DATE", "DATE_RANGE", "MONTH_NAME", "MONTH_NO", "WEEK_NO", "QUARTER_YEAR",
     "RECEIPT_NO", "TRANSACTION_TYPE", "BRAND", "MODEL", "LONG_DESCRIPTION", "UNIT_TYPE", "PRODUCT_TAG",
     "SOLD_QTY", "TAG", "ASSOCIATE", "EXT_PRICE_W_TAX","GENERAL_NOTES",
 ]
@@ -229,12 +231,12 @@ STORE_NAME_MAP = {
     "RAPTOR SM DASMA": "RAPTOR SM DASMA",
     "RAPTOR SM NORTH EDSA": "RAPTOR SM NORTH EDSA",
     "RINGCONN SM BAGUIO": "RINGCONN SM CITY BAGUIO",
-    "UG ALABANG": "UG ALABANG",
-    "UG BGC": "UG BGC",
-    "UG UPTOWN MALL": "UG UPTOWN MALL",
-    "UG GREENHILLS": "UG GREENHILLS",
-    "UG MOA": "UG MALL OF ASIA",
-    "UG VERTISNORTH": "UG VERTIS NORTH",
+    "UG ALABANG": "URBAN GADGETS ALABANG",
+    "UG BGC": "URBAN GADGETS BGC",
+    "UG UPTOWN MALL": "URBAN GADGETS UPTOWN MALL",
+    "UG GREENHILLS": "URBAN GADGETS GREENHILLS",
+    "UG MOA": "URBAN GADGETS MALL OF ASIA",
+    "UG VERTISNORTH": "URBAN GADGETS VERTIS NORTH",
     "ZENITH EASTWOOD": "ZENITH EASTWOOD",
     "ZENITH GLORIETTA 4": "ZENITH GLORIETTA",
     "ZENITH PIONEER": "ZENITH PIONEER",
@@ -337,8 +339,8 @@ def format_date_columns(ws) -> None:
     headers = [cell.value for cell in ws[1]]
     for col_idx, name in enumerate(headers, start=1):
         if name == "RCPT_DATE":
-            for row_idx in range(2, ws.max_row + 1):
-                ws.cell(row=row_idx, column=col_idx).number_format = DATE_DISPLAY_FORMAT
+            for (cell,) in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx):
+                cell.number_format = DATE_DISPLAY_FORMAT
 
 def dates_for_excel(frame: pd.DataFrame) -> pd.DataFrame:
     """Return a copy whose date columns hold calendar dates only (no time-of-day) for Excel output."""
@@ -642,8 +644,8 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list, mask_log: list) -> p
                             stays JINKO when the description does not start with a known brand
       "*" + Akaso desc   -> Akaso
       PLAUD / PLAUDAI    -> PlaudAi
-      ZZ                 -> removed when it is a Paper Bag with a zero price (audit log); otherwise the first word of
-                            LONG_DESCRIPTION
+      ZZ                 -> the first word of LONG_DESCRIPTION, except Paper Bags, which stay ZZ until
+                            remove_zz_paper_bags() removes them at the end of the run
     """
     if "BRAND" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
         return df
@@ -687,23 +689,30 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list, mask_log: list) -> p
     if mask_zz.any():
         long_desc = desc_now()
         has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
-        zero_price = pd.to_numeric(df["EXT_PRICE_W_TAX"], errors="coerce").fillna(0) == 0 if "EXT_PRICE_W_TAX" in df.columns else None
-        if zero_price is not None:
-            to_remove = mask_zz & has_paper_bag & zero_price
-            if to_remove.any():
-                removed_rows = df[to_remove].copy()
-                removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag with Zero Price"
-                audit_log.append(removed_rows)
-                df = df[~to_remove].reset_index(drop=True)
-                before = before[~to_remove].reset_index(drop=True)
-            long_desc = desc_now()
-            mask_zz = brand_now().str.upper().eq("ZZ")
-            has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
+        # Paper Bag rows are kept here; remove_zz_paper_bags() removes them at the very end of the run
         rename = mask_zz & ~has_paper_bag
         if rename.any():
             df.loc[rename, "BRAND"] = long_desc[rename].map(lambda d: d.split()[0].capitalize() if d.split() else "ZZ")
         _log_change(mask_log, "Brand", "ZZ -> first word of description", before, brand_now())
     return df
+
+def remove_zz_paper_bags(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """
+    Final ZZ step. Runs once every other ZZ / interest / pairing / roll-up step is finished: any row that is
+    still brand ZZ and tagged Paper Bag is removed (whatever its price) and logged in the audit sheet.
+    """
+    if "BRAND" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
+        return df
+    is_zz = df["BRAND"].fillna("").astype(str).str.strip().str.upper().eq("ZZ")
+    has_paper_bag = df["LONG_DESCRIPTION"].fillna("").astype(str).str.contains("Paper Bag", case=False, na=False)
+    mask = is_zz & has_paper_bag
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
 
 
 def unify_brand_spelling(df: pd.DataFrame, mask_log: list) -> pd.DataFrame:
@@ -1516,6 +1525,114 @@ def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     return df[~mask].copy().reset_index(drop=True)
 
 
+# ======================================================================
+# Date modes: MoM (two date ranges, one per month) and WoW (7-day weeks counted from the first start date)
+# ======================================================================
+def _option_date(value) -> Optional[pd.Timestamp]:
+    """A date typed in the app (ISO 'YYYY-MM-DD', or anything pandas reads) as a midnight Timestamp, or None when blank."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        raise ValueError(f"Date not understood: {value!r}")
+    return pd.Timestamp(ts).normalize()
+
+
+def resolve_date_selection(options, dates: pd.Series) -> Optional[dict]:
+    """
+    Turns the app's options into a ready selection, or None when no dates were chosen (the whole file is cleaned as before).
+      MoM: options = {"mode": "mom", "ranges": [(start, end), (start, end)]}     -> rows outside both ranges are dropped
+      WoW: options = {"mode": "wow", "start": start, "end": end}                 -> rows outside start..end are dropped;
+           a blank end runs to the latest date in the file, a blank start to the earliest.
+    """
+    if not options:
+        return None
+    mode = str(options.get("mode") or "").lower()
+    valid = dates.dropna()
+    if mode == "mom":
+        ranges = []
+        for pair in options.get("ranges") or []:
+            start, end = _option_date(pair[0]), _option_date(pair[1])
+            if start is None and end is None:
+                continue
+            if start is None or end is None:
+                raise ValueError("MoM Mode: each date range needs both a start and an end date.")
+            if end < start:
+                raise ValueError(f"MoM Mode: the range {start:%m/%d/%Y} - {end:%m/%d/%Y} ends before it starts.")
+            ranges.append((start, end))
+        if not ranges:
+            return None
+        label = "MoM: " + " and ".join(f"{a:%m/%d/%Y}-{b:%m/%d/%Y}" for a, b in ranges)
+        return {"mode": "mom", "ranges": ranges, "label": label, "suffix": "MoM"}
+    if mode == "wow":
+        start, end = _option_date(options.get("start")), _option_date(options.get("end"))
+        if start is None and end is None:
+            return None
+        if valid.empty:
+            raise ValueError("WoW Mode: the file has no valid dates to count weeks from.")
+        start = start if start is not None else valid.min().normalize()
+        end = end if end is not None else valid.max().normalize()
+        if end < start:
+            raise ValueError(f"WoW Mode: the end date {end:%m/%d/%Y} is before the start date {start:%m/%d/%Y}.")
+        label = f"WoW: weeks from {start:%m/%d/%Y} to {end:%m/%d/%Y}"
+        return {"mode": "wow", "start": start, "end": end, "label": label, "suffix": "WoW"}
+    return None
+
+
+def selection_mask(dates: pd.Series, selection: dict) -> pd.Series:
+    """True for rows inside the selected range(s). Rows with no valid date are never inside."""
+    day = dates.dt.normalize()
+    if selection["mode"] == "mom":
+        mask = pd.Series(False, index=dates.index)
+        for start, end in selection["ranges"]:
+            mask |= (day >= start) & (day <= end)
+        return mask
+    return (day >= selection["start"]) & (day <= selection["end"])
+
+
+def range_label(start: pd.Timestamp, end: pd.Timestamp) -> str:
+    """'Dec 1-18' for a range inside one month, 'Nov 25-Dec 8' across two months, 'Dec 1' for a single day.
+    A range that crosses a year gets the years: 'Dec 28 2026-Jan 3 2027'."""
+    a, b = MONTH_ABBR[start.month - 1], MONTH_ABBR[end.month - 1]
+    if start == end:
+        return f"{a} {start.day}"
+    if start.year != end.year:
+        return f"{a} {start.day} {start.year}-{b} {end.day} {end.year}"
+    if start.month == end.month:
+        return f"{a} {start.day}-{end.day}"
+    return f"{a} {start.day}-{b} {end.day}"
+
+
+def mom_range_labels(dates: pd.Series, ranges) -> pd.Series:
+    """Each row gets the label of the selected range its date falls in (the first one, if ranges overlap).
+    Rows outside every range get no label (they are dropped at the end anyway)."""
+    day = dates.dt.normalize()
+    labels = pd.Series([None] * len(dates), index=dates.index, dtype=object)
+    for start, end in ranges:
+        inside = (day >= start) & (day <= end) & labels.isna()
+        labels[inside] = range_label(start, end)
+    return labels
+
+
+def wow_week_labels(dates: pd.Series, start: pd.Timestamp) -> pd.Series:
+    """
+    'Nov W1' style tags. Week 1 begins on the selected start date and every 7 days starts the next week.
+    A week is named for the month its first day falls in, and its number counts the weeks that started in that month
+    (so Oct 27 - Nov 2 is 'Oct W1' and the following week, from Nov 3, is 'Nov W1'). The last, shorter block gets its own number.
+    """
+    day = dates.dt.normalize()
+    block = ((day - start).dt.days // 7).where(day >= start)
+    labels = {}
+    seen = {}
+    for b in sorted(int(x) for x in block.dropna().unique()):
+        week_start = start + pd.Timedelta(days=7 * b)
+        key = (week_start.year, week_start.month)
+        seen[key] = seen.get(key, 0) + 1
+        labels[b] = f"{MONTH_ABBR[week_start.month - 1]} W{seen[key]}"
+    return block.map(lambda b: labels.get(int(b)) if pd.notna(b) else None)
+
+
+
 def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_rows_merged):
     """Small summary dict returned to the app so it can show what the run actually did."""
     removed, pairs, interest_unapplied, interest_mismatch = [], 0, 0, 0
@@ -1579,7 +1696,19 @@ def _fit_widths(ws, max_width: int = 46) -> None:
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(longest + 2, 10), max_width)
 
 
-def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, dict]:
+def _format_sheet(ws, table_name, style) -> None:
+    """Table, frozen header, widths and date format for one freshly written sheet."""
+    if ws.max_row < 2:                      # a table needs at least one data row to open cleanly in Excel
+        return
+    table = Table(displayName=table_name, ref=f"A1:{get_column_letter(ws.max_column)}{ws.max_row}")
+    table.tableStyleInfo = TableStyleInfo(name=style, showRowStripes=True)
+    ws.add_table(table)
+    ws.freeze_panes = "A2"
+    _fit_widths(ws)
+    format_date_columns(ws)
+
+
+def process_brand_model(input_file_path: str, progress=None, options=None) -> tuple[int, str, dict]:
     input_path = Path(input_file_path)
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found:\n{input_path}")
@@ -1620,6 +1749,9 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
     # Dates next, before any step can copy rows into the audit log, so audit rows show the same parsed date as the main sheet
     say("Parsing dates…")
     df["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in df["RCPT_DATE"]], errors="coerce")
+    selection = resolve_date_selection(options, df["RCPT_DATE"])   # None = no dates chosen: the whole file, as before
+    if selection:
+        say(f"Date selection — {selection['label']}")
 
     say("Removing Allocation Warehouse store…")
     df = remove_excluded_stores(df, audit_log)
@@ -1648,16 +1780,25 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
         df["TAG"] = df["TAG"].map(canonical_tag)
 
     dates = df["RCPT_DATE"]
-    month_no = dates.dt.month.astype("Int64")
-    month_name = month_no.map(lambda m: MONTH_ABBR[int(m) - 1] if pd.notna(m) else None)
-    iso_weeks = dates.dt.isocalendar().week
-    week_no = pd.Series([f"W{int(w):02d}" if pd.notna(w) else None for w in iso_weeks], index=df.index)
-    quarter_year = pd.Series([f"Q{d.quarter} {d.year}" if pd.notna(d) else None for d in dates], index=df.index)
+    mode = selection["mode"] if selection else "regular"
     pos = df.columns.get_loc("RCPT_DATE") + 1
-    df.insert(pos, "MONTH_NAME", month_name)
-    df.insert(pos + 1, "MONTH_NO", month_no)
-    df.insert(pos + 2, "WEEK_NO", week_no)
-    df.insert(pos + 3, "QUARTER_YEAR", quarter_year)
+    month_no = dates.dt.month.astype("Int64")
+    if mode == "mom":
+        # MoM: DATE_RANGE ('Dec 1-18', from the selected ranges) replaces MONTH_NAME; no WEEK_NO, no QUARTER_YEAR
+        df.insert(pos, "DATE_RANGE", mom_range_labels(dates, selection["ranges"]))
+        df.insert(pos + 1, "MONTH_NO", month_no)
+    elif mode == "wow":
+        # WoW: only WEEK_NO ('Nov W1' style, counted from the first start date); no month or quarter columns
+        df.insert(pos, "WEEK_NO", wow_week_labels(dates, selection["start"]))
+    else:
+        month_name = month_no.map(lambda m: MONTH_ABBR[int(m) - 1] if pd.notna(m) else None)
+        iso_weeks = dates.dt.isocalendar().week
+        week_no = pd.Series([f"W{int(w):02d}" if pd.notna(w) else None for w in iso_weeks], index=df.index)
+        quarter_year = pd.Series([f"Q{d.quarter} {d.year}" if pd.notna(d) else None for d in dates], index=df.index)
+        df.insert(pos, "MONTH_NAME", month_name)
+        df.insert(pos + 1, "MONTH_NO", month_no)
+        df.insert(pos + 2, "WEEK_NO", week_no)
+        df.insert(pos + 3, "QUARTER_YEAR", quarter_year)
 
     for col in TEXT_ID_COLUMNS:
         if col in df.columns:
@@ -1678,6 +1819,9 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
     df = roll_up_accessories(df, "EXT_PRICE_W_TAX")
     accessory_rows_merged = rows_before_rollup - len(df)
 
+    say("Removing ZZ Paper Bag lines…")
+    df = remove_zz_paper_bags(df, audit_log)
+
     zero_price_mask = df["EXT_PRICE_W_TAX"].fillna(0) == 0
     if zero_price_mask.any():
         zero_df = df[zero_price_mask].copy()
@@ -1695,6 +1839,14 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
 
     df = df.sort_values("_SEQ", kind="stable").reset_index(drop=True)
 
+    # Applied last so that sale/return pairs and interest lines were matched on the whole file first.
+    rows_outside_selection = 0
+    if selection:
+        say("Applying the date selection…")
+        inside = selection_mask(df["RCPT_DATE"], selection)
+        rows_outside_selection = int((~inside).sum())
+        df = df[inside].reset_index(drop=True)
+
     # ---- the trimmed output: only OUTPUT_COLUMNS ----
     trimmed = df[[c for c in OUTPUT_COLUMNS if c in df.columns]].copy()
 
@@ -1702,7 +1854,7 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     yesterday_date = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
     range_label = date_range_label(trimmed["RCPT_DATE"]) if "RCPT_DATE" in trimmed.columns else None
-    base_filename = f"cleaned_brand_model_{range_label or yesterday_date}"
+    base_filename = f"cleaned_brand_model_{range_label or yesterday_date}" + (f"_{selection['suffix']}" if selection else "")
     output_file = OUTPUT_DIR / f"{base_filename}.xlsx"
     counter = 1
     while output_file.exists():
@@ -1735,24 +1887,18 @@ def process_brand_model(input_file_path: str, progress=None) -> tuple[int, str, 
         else:
             pd.DataFrame(columns=["TYPE", "RULE", "ORIGINAL", "RESULT", "ROWS"]).to_excel(writer, sheet_name="Masking Summary", index=False)
 
-    say("Formatting workbook…")
-    wb = openpyxl.load_workbook(output_file)
-    for sheet, table_name, style in (("Brand-Model Data", "BrandModelTable", "TableStyleMedium2"),
-                                     ("Removal Audit Log", "RemovalAuditTable", "TableStyleMedium7"),
-                                     ("Masking Summary", "MaskingSummaryTable", "TableStyleMedium4")):
-        ws = wb[sheet]
-        if ws.max_row < 2:                      # a table needs at least one data row to open cleanly in Excel
-            continue
-        table = Table(displayName=table_name, ref=f"A1:{get_column_letter(ws.max_column)}{ws.max_row}")
-        table.tableStyleInfo = TableStyleInfo(name=style, showRowStripes=True)
-        ws.add_table(table)
-        ws.freeze_panes = "A2"
-        _fit_widths(ws)
-    format_date_columns(wb["Brand-Model Data"])
-    format_date_columns(wb["Removal Audit Log"])
-    wb.save(output_file)
+        # Format the sheets in place while the workbook is still open: no second load and no second save of the file.
+        say("Formatting workbook…")
+        for sheet, table_name, style in (("Brand-Model Data", "BrandModelTable", "TableStyleMedium2"),
+                                         ("Removal Audit Log", "RemovalAuditTable", "TableStyleMedium7"),
+                                         ("Masking Summary", "MaskingSummaryTable", "TableStyleMedium4")):
+            _format_sheet(writer.sheets[sheet], table_name, style)
+        say("Saving workbook…")
 
     stats = _build_run_stats(rows_in, len(trimmed), audit_df, unmapped_stores, accessory_rows_merged)
+    if selection:
+        stats["removed"].append(("Outside the selected dates", rows_outside_selection))
+        stats["date_selection"] = selection["label"]
     stats["blank_models"] = blank_models
     stats["model_derived"] = model_derived
     stats["brand_renames"] = int(masking_df.loc[masking_df["TYPE"] == "Brand", "ROWS"].sum()) if len(masking_df) else 0

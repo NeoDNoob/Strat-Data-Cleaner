@@ -28,7 +28,7 @@ import webbrowser
 import urllib.request
 from tkinter import ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageTk
 
 try:
     import winsound  # Windows only: system sounds for the completion alert
@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.19.32"
+APP_VERSION = "v3.19.34"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -219,15 +219,34 @@ def px(value, widget=None):
 
 
 # ======================================================================
-# Motion: one shared clock for every short UI animation
-#   * a single ~30 fps timer that only runs while something is animating
+# Motion: one shared clock for every UI animation
+#   * a single ~60 fps timer that only runs while something is animating
+#   * frames are scheduled against a fixed cadence: the next frame is due one frame after the LAST DUE time, not
+#     one frame after the last callback, so a slow frame never pushes every later frame back
 #   * time comes from the clock (a slow frame catches up instead of slowing the motion down)
 #   * while the window is minimized every animation jumps to its end state
 #   * before the first reveal (`_motion["on"]` is False) changes apply instantly, so nothing plays at startup
+#   * Windows' default timer tick is ~15.6 ms, which turns an after(16) into a 16-31 ms wait and makes 60 fps
+#     judder; _hires_timer() asks for 1 ms ticks while the window is open (released again on exit)
 # ======================================================================
 _motion = {"on": False}
-_anim = {"items": {}, "job": None}
-ANIM_FRAME_MS = 33
+_anim = {"items": {}, "job": None, "due": 0.0}
+ANIM_FRAME_MS = 16            # ~60 fps
+_FRAME_S = ANIM_FRAME_MS / 1000.0
+HEAVY_FRAME_MS = 33           # colour fades that re-draw CustomTkinter widgets run at ~30 fps (they are not faster to the eye)
+_hires = {"on": False}
+
+
+def _hires_timer(enable):
+    """Windows only: 1 ms timer resolution while the window is open, so a 16 ms frame really arrives after 16 ms."""
+    if sys.platform != "win32" or _hires["on"] == enable:
+        return
+    try:
+        winmm = ctypes.windll.winmm
+        (winmm.timeBeginPeriod if enable else winmm.timeEndPeriod)(1)
+        _hires["on"] = enable
+    except Exception:
+        pass
 
 
 def _ease_out(t):
@@ -238,23 +257,46 @@ def _linear(t):
     return t
 
 
-def animate(key, duration_ms, step, done=None, ease=_ease_out):
+def animate(key, duration_ms, step, done=None, ease=_ease_out, min_ms=0):
     """Runs step(eased_t) from 0 to 1 on the shared clock. Starting a key again replaces the running
-    animation with that key. With motion off, or a zero duration, it jumps straight to the end state."""
+    animation with that key. With motion off, or a zero duration, it jumps straight to the end state.
+    min_ms > 0 limits a heavy animation to one step per min_ms (the last step always runs)."""
     _anim["items"].pop(key, None)
     if not _motion["on"] or duration_ms <= 0:
         step(1.0)
         if done:
             done()
         return
-    _anim["items"][key] = {"t0": time.perf_counter(), "dur": duration_ms / 1000.0,
-                           "step": step, "done": done, "ease": ease}
-    if _anim["job"] is None:
-        _anim["job"] = app.after(ANIM_FRAME_MS, _anim_tick)
+    _anim["items"][key] = {"t0": time.perf_counter(), "dur": duration_ms / 1000.0, "step": step, "done": done,
+                           "ease": ease, "gap": min_ms / 1000.0, "last": 0.0, "loop": False}
+    _anim_schedule()
+
+
+def animate_frames(key, step):
+    """Calls step(seconds_since_start) on every frame until animate_cancel(key). For things that run for as long
+    as something lasts (the progress bar's sweep, the flowing button gradient). Not switched off by `_motion`."""
+    _anim["items"][key] = {"t0": time.perf_counter(), "dur": 0.0, "step": step, "done": None,
+                           "ease": _linear, "gap": 0.0, "last": 0.0, "loop": True}
+    _anim_schedule()
 
 
 def animate_cancel(key):
     _anim["items"].pop(key, None)
+
+
+def _anim_schedule():
+    """Arms the next frame (unless the clock is already armed)."""
+    if _anim["job"] is not None:
+        return
+    now = time.perf_counter()
+    due = _anim["due"] + _FRAME_S
+    if due <= now:                 # the clock was idle, or we fell behind: start a fresh cadence
+        due = now + _FRAME_S
+    _anim["due"] = due
+    try:
+        _anim["job"] = app.after(max(1, int(round((due - now) * 1000.0))), _anim_tick)
+    except Exception:
+        _anim["job"] = None
 
 
 def _anim_tick():
@@ -267,10 +309,22 @@ def _anim_tick():
     for key, item in list(_anim["items"].items()):
         if _anim["items"].get(key) is not item:   # replaced or cancelled by an earlier step this frame
             continue
+        if item["loop"]:
+            if minimized:                          # nothing is drawn while the window is minimized
+                continue
+            try:
+                item["step"](now - item["t0"])
+            except Exception:                      # e.g. the widget is gone: stop quietly
+                if _anim["items"].get(key) is item:
+                    del _anim["items"][key]
+            continue
         t = 1.0 if minimized else min(1.0, (now - item["t0"]) / item["dur"])
+        finished = t >= 1.0
+        if not finished and item["gap"] and now - item["last"] < item["gap"] - 0.004:
+            continue                               # heavy animation: skip this frame
+        item["last"] = now
         try:
             item["step"](item["ease"](t))
-            finished = t >= 1.0
         except Exception:                          # e.g. the widget is gone: finish the animation quietly
             finished = True
         if finished:
@@ -282,10 +336,7 @@ def _anim_tick():
                 except Exception:
                     pass
     if _anim["items"]:
-        try:
-            _anim["job"] = app.after(ANIM_FRAME_MS, _anim_tick)
-        except Exception:
-            pass
+        _anim_schedule()
 
 
 # ======================================================================
@@ -402,19 +453,35 @@ def render_gradient(w, h, stops, radius, bg, border=None, border_w=1, sheen=0.0)
     return photo
 
 
-def render_flow_frame(big, w, h, offset, radius, bg, border=None, border_w=1, sheen=0.0):
-    """One frame of a flowing gradient: a w-wide window cut out of a pre-rendered, seamlessly looping strip."""
+_SHEEN_RESIZED = {}
+
+
+def _sheen_for(w, h, sheen):
+    """The sheen ramp stretched to w x h, kept so a flowing button does not resize it on every frame."""
+    key = (w, h, round(sheen, 3))
+    img = _SHEEN_RESIZED.get(key)
+    if img is None:
+        if len(_SHEEN_RESIZED) > 48:
+            _SHEEN_RESIZED.clear()
+        img = _sheen_ramp(round(sheen, 3)).resize((w, h), Image.BILINEAR)
+        _SHEEN_RESIZED[key] = img
+    return img
+
+
+def render_flow_image(big, w, h, offset, radius, bg, border=None, border_w=1, sheen=0.0):
+    """One frame of a flowing gradient (a PIL image): a w-wide window cut out of a pre-rendered, seamlessly looping strip.
+    The caller pastes it into one reused PhotoImage, so a frame costs a crop and two pastes, not a new Tk image."""
     w, h = max(int(w), 2), max(int(h), 2)
     grad = big.crop((offset, 0, offset + w, h))
     if sheen > 0:
-        grad.paste((255, 255, 255), (0, 0), _sheen_ramp(round(sheen, 3)).resize((w, h), Image.BILINEAR))
+        grad.paste((255, 255, 255), (0, 0), _sheen_for(w, h, sheen))
     img = Image.new("RGB", (w, h), _hex_to_rgb(bg))
     if border:
         img.paste(_hex_to_rgb(border), (0, 0), _rounded_mask(w, h, radius, 0))
         img.paste(grad, (0, 0), _rounded_mask(w, h, radius, border_w))
     else:
         img.paste(grad, (0, 0), _rounded_mask(w, h, radius, 0))
-    return ImageTk.PhotoImage(img)
+    return img
 
 
 # ======================================================================
@@ -428,15 +495,16 @@ class GradientButton(tk.Canvas):
     """
 
     _OWN_KEYS = ("text", "fg_color", "hover_color", "border_color", "text_color",
-                 "gradient_to", "command", "state", "font", "corner_radius", "hover_flow")
+                 "gradient_to", "command", "state", "font", "corner_radius", "hover_pulse", "busy")
 
-    _FLOW_PERIOD = 2.6    # seconds for the colours to travel one full loop while hovering
-    _FLOW_FRAMES = 48     # the loop is quantised to this many cached frames
+    _FLOW_PERIOD = 1.8    # seconds for the colours to travel one full loop while the cleaner runs
+    _PULSE_PERIOD = 1.1   # seconds for one hover pulse (base colour -> hover colour -> back)
+    _HOVER_STEPS = 12     # the hover fade is drawn in this many steps (each one is a cached image)
 
     def __init__(self, master, text="", font=("Segoe UI", 12, "bold"), fg_color=ACCENT_ORANGE,
                  hover_color=HOVER_ORANGE, border_color=None, text_color=WHITE, gradient_to=None,
                  corner_radius=10, width=100, height=44, command=None, state="normal",
-                 bg=NAVY_BLUE, hover_flow=False, **_ignored):
+                 bg=NAVY_BLUE, hover_pulse=False, **_ignored):
         scale = widget_scale(master)
         super().__init__(master, width=int(width * scale), height=int(height * scale), bg=bg,
                          highlightthickness=0, bd=0, takefocus=1,
@@ -462,19 +530,21 @@ class GradientButton(tk.Canvas):
         self._gb_img = None
         self._gb_txt = None
         self._gb_photo = None
-        self._gb_lvl = 0.0            # hover amount 0..1 (animated, quantised to steps of 0.2 so redraws stay cached)
+        self._gb_lvl = 0.0            # hover amount 0..1 (animated, quantised to _HOVER_STEPS so redraws stay cached)
         self._gb_key = ("gb", id(self))
         self._gb_cap = ""             # optional keycap hint in the corner (e.g. "1")
         self._gb_cap_items = None
         self._gb_cap_key = None
         self._gb_cap_ok = True
-        self._gb_flow = bool(hover_flow)   # when True, the gradient flows (like RGB lighting) while hovered
+        self._gb_pulse = bool(hover_pulse)  # when True, the colour pulses while hovered (nothing else moves)
+        self._gb_pulse_key = ("gb-pulse", id(self))
+        self._gb_pulse_run = False
+        self._gb_busy = False               # True while this button's cleaner is running: the gradient rolls
         self._gb_flow_run = False
-        self._gb_flow_job = None
+        self._gb_flow_key = ("gb-flow", id(self))
         self._gb_flow_t0 = 0.0
-        self._gb_flow_idx = 0
         self._gb_flow_big = None           # (key, looping strip image)
-        self._gb_flow_frames = {}          # frames drawn this hover, freed when the effect stops
+        self._gb_flow_photo = None         # the one PhotoImage every flow frame is pasted into (freed when it stops)
 
         self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", lambda e: self._set_flag("_gb_hover", True))
@@ -492,7 +562,7 @@ class GradientButton(tk.Canvas):
         mapping = {"text": "_gb_text", "fg_color": "_gb_fg", "hover_color": "_gb_hover_color",
                    "border_color": "_gb_border", "text_color": "_gb_text_color",
                    "gradient_to": "_gb_gradient_to", "command": "_gb_command",
-                   "font": "_gb_font", "corner_radius": "_gb_radius", "hover_flow": "_gb_flow"}
+                   "font": "_gb_font", "corner_radius": "_gb_radius", "hover_pulse": "_gb_pulse"}
         for key, attr in mapping.items():
             if key in kw:
                 setattr(self, attr, kw.pop(key))
@@ -501,6 +571,17 @@ class GradientButton(tk.Canvas):
             self._gb_state = kw.pop("state")
             tk.Canvas.configure(self, cursor="hand2" if self._gb_state == "normal" else "arrow")
             changed = True
+        if "busy" in kw:
+            busy = bool(kw.pop("busy"))
+            if busy != self._gb_busy:
+                self._gb_busy = busy
+                if busy:
+                    self._pulse_stop(settle=True)
+                    self._flow_start()
+                else:
+                    self._gb_lvl = 0.0
+                    self._flow_stop()
+                changed = True
         if kw:
             tk.Canvas.configure(self, **kw)
         if changed:
@@ -575,8 +656,9 @@ class GradientButton(tk.Canvas):
         if also_unpress:
             self._gb_pressed = False
         if name == "_gb_hover":
-            if value:
-                self._flow_start()
+            if value and self._pulse_start():
+                return
+            self._pulse_stop()
             self._tween_hover()
         else:
             self._schedule(immediate=True)
@@ -643,7 +725,7 @@ class GradientButton(tk.Canvas):
         self._draw_keycap(w, h, st, scale)
 
     # ---- motion + keycap ----
-    def _tween_hover(self, duration=120):
+    def _tween_hover(self, duration=100):
         """Eases the hover amount toward 1 (pointer over) or 0 (pointer away)."""
         target = 1.0 if self._gb_hover else 0.0
         start = self._gb_lvl
@@ -651,9 +733,10 @@ class GradientButton(tk.Canvas):
             animate_cancel(self._gb_key)
             self._schedule(immediate=True)
             return
+        n = float(self._HOVER_STEPS)
 
         def step(t):
-            lvl = round((start + (target - start) * t) * 5) / 5.0
+            lvl = round((start + (target - start) * t) * n) / n
             if lvl != self._gb_lvl:
                 self._gb_lvl = lvl
                 self._schedule(immediate=True)
@@ -662,55 +745,81 @@ class GradientButton(tk.Canvas):
 
     # ---- hover flow (animated gradient) ----
     def _flow_start(self):
-        """Starts the flowing gradient when the pointer enters (only once the window's motion is on)."""
-        if not self._gb_flow or not _motion["on"] or self._gb_state != "normal" or self._gb_flow_run:
+        """Starts the rolling gradient on the button whose cleaner is running (only once the window's motion is on)."""
+        if not self._gb_busy or not _motion["on"] or self._gb_state != "normal" or self._gb_flow_run:
             return
         self._gb_flow_run = True
         self._gb_flow_t0 = time.perf_counter()
-        self._gb_flow_idx = 0
-        self._flow_tick()
+        animate_frames(self._gb_flow_key, self._flow_frame)
 
     def _flow_stop(self):
         self._gb_flow_run = False
-        if self._gb_flow_job is not None:
-            try:
-                self.after_cancel(self._gb_flow_job)
-            except Exception:
-                pass
-            self._gb_flow_job = None
-        self._gb_flow_frames.clear()       # free the cached frames
+        animate_cancel(self._gb_flow_key)
         self._gb_flow_big = None
+        self._gb_flow_photo = None         # free the reused image
         self._schedule(immediate=True)     # back to the normal static look
 
-    def _flow_tick(self):
-        self._gb_flow_job = None
-        if not self._gb_flow_run:
-            return
+    # ---- hover pulse (colour only) ----
+    def _pulse_start(self):
+        """Pulses the button's colour while the pointer is over it. Returns False when there is nothing to pulse
+        (not enabled for this button, motion off, disabled, or the button is running)."""
+        if not self._gb_pulse or not _motion["on"] or self._gb_state != "normal" or self._gb_busy:
+            return False
+        if self._gb_pulse_run:
+            return True
+        self._gb_pulse_run = True
+        t0 = time.perf_counter()
+        n = float(self._HOVER_STEPS)
+        animate_cancel(self._gb_key)                       # the one-shot hover tween must not fight the pulse
+
+        def frame(_elapsed):
+            try:
+                if (not self._gb_pulse_run or not self.winfo_exists() or not self._gb_hover
+                        or self._gb_state != "normal" or self._gb_busy):
+                    self._pulse_stop()
+                    self._tween_hover()
+                    return
+                phase = ((time.perf_counter() - t0) / self._PULSE_PERIOD) % 1.0
+                lvl = round((0.5 - 0.5 * math.cos(2 * math.pi * phase)) * n) / n   # 0 -> 1 -> 0, eased
+                if lvl != self._gb_lvl and not self._gb_pressed:
+                    self._gb_lvl = lvl
+                    self._schedule(immediate=True)
+            except Exception:
+                self._gb_pulse_run = False
+                animate_cancel(self._gb_pulse_key)
+
+        animate_frames(self._gb_pulse_key, frame)
+        return True
+
+    def _pulse_stop(self, settle=False):
+        if self._gb_pulse_run:
+            self._gb_pulse_run = False
+            animate_cancel(self._gb_pulse_key)
+        if settle:
+            self._gb_lvl = 0.0
+
+    def _flow_frame(self, _elapsed):
+        """One frame of the flow, on the shared 60 fps clock. The colours move a few pixels per frame, so every frame
+        is different and they glide (nothing is quantised to a handful of cached frames)."""
         try:
-            if not self.winfo_exists():
+            if not self._gb_flow_run or not self.winfo_exists():
+                self._gb_flow_run = False
+                animate_cancel(self._gb_flow_key)
                 return
-            # keep flowing while hovered, and through the fade-out after the pointer leaves
-            if self._gb_state != "normal" or (not self._gb_hover and self._gb_lvl <= 0.0):
+            # rolls for as long as this button's cleaner is running
+            if self._gb_state != "normal" or not self._gb_busy:
                 self._flow_stop()
                 return
-            try:
-                minimized = self.winfo_toplevel().state() == "iconic"
-            except Exception:
-                minimized = False
-            if not minimized and not self._gb_pressed:
-                phase = ((time.perf_counter() - self._gb_flow_t0) / self._FLOW_PERIOD) % 1.0
-                idx = int(phase * self._FLOW_FRAMES)
-                if idx != self._gb_flow_idx:
-                    self._gb_flow_idx = idx
-                    self._redraw()
-            self._gb_flow_job = self.after(33, self._flow_tick)
+            if not self._gb_pressed:
+                self._redraw()
         except Exception:
             self._gb_flow_run = False
+            animate_cancel(self._gb_flow_key)
 
     def _flow_photo(self, w, h, st, radius, scale):
         """The current frame of the flowing gradient, built only from this button's own colours."""
         fg, hv = self._gb_fg, self._gb_hover_color
-        lvl = self._gb_lvl                                   # fades the effect in and out with the hover
+        lvl = 1.0                                            # the running button always shows the full effect
         light = _mix(hv, "#FFFFFF", 0.30)
         palette = [_mix(fg, c, lvl) for c in (fg, hv, light, hv, fg)]   # first == last, so the loop is seamless
         loop = max(int(w * 1.5), w + 2)
@@ -721,17 +830,15 @@ class GradientButton(tk.Canvas):
             big.paste(strip, (0, 0))
             big.paste(strip, (loop, 0))
             self._gb_flow_big = (bkey, big)
-            self._gb_flow_frames.clear()
-        idx = self._gb_flow_idx
-        fkey = (idx, bkey, radius, st["border"])
-        photo = self._gb_flow_frames.get(fkey)
-        if photo is None:
-            offset = int((1.0 - idx / self._FLOW_FRAMES) * loop) % loop   # colours travel left to right
-            photo = render_flow_frame(self._gb_flow_big[1], w, h, offset, radius, self._gb_bg, st["border"],
-                                      max(1, int(round(scale))), 0.07)
-            if len(self._gb_flow_frames) > 160:
-                self._gb_flow_frames.clear()
-            self._gb_flow_frames[fkey] = photo
+        phase = ((time.perf_counter() - self._gb_flow_t0) / self._FLOW_PERIOD) % 1.0
+        offset = int((1.0 - phase) * loop) % loop            # colours travel left to right
+        img = render_flow_image(self._gb_flow_big[1], w, h, offset, radius, self._gb_bg, st["border"],
+                                max(1, int(round(scale))), 0.07)
+        photo = self._gb_flow_photo
+        if photo is None or photo.width() != w or photo.height() != h:
+            photo = self._gb_flow_photo = ImageTk.PhotoImage(img)
+        else:
+            photo.paste(img)
         return photo
 
     def pulse(self):
@@ -860,8 +967,7 @@ class HeaderBanner(tk.Canvas):
         self._hb_lift = 1.0
         self._hb_shimmer_on = False
         self._hb_shimmer_job = None
-        self._hb_shimmer_t0 = 0.0
-        self._hb_shimmer_busy = False
+        self._hb_shimmer_next = 0.0
         self.bind("<Configure>", self._on_configure)
 
     # ---- subtitle shimmer ----
@@ -874,49 +980,57 @@ class HeaderBanner(tk.Canvas):
         if self._hb_shimmer_on:
             return
         self._hb_shimmer_on = True
-        self._hb_shimmer_t0 = time.perf_counter() + 0.5   # first pass shortly after the window appears
+        self._hb_shimmer_next = time.perf_counter() + 0.5   # first pass shortly after the window appears
         self._shimmer_tick()
 
     def _shimmer_tick(self):
+        """Waits for the next pass (a cheap check a few times a second); the pass itself runs on the shared 60 fps clock."""
         self._hb_shimmer_job = None
         try:
             if not self.winfo_exists():
                 return
-            try:
-                minimized = self.winfo_toplevel().state() == "iconic"
-            except Exception:
-                minimized = False
-            active = False
-            chars = self._hb_chars
-            if chars and not minimized:
+            now = time.perf_counter()
+            if now >= self._hb_shimmer_next:
                 cycle = self._SHIMMER_SWEEP + self._SHIMMER_PAUSE
-                t = (time.perf_counter() - self._hb_shimmer_t0) % cycle
-                if t < self._SHIMMER_SWEEP:
-                    active = True
-                    p = t / self._SHIMMER_SWEEP
-                    p = p * p * (3 - 2 * p)                                   # ease in and out
-                    band = self._SHIMMER_BAND
-                    center = -band + (1.0 + 2 * band) * p
-                    last = max(1, len(self._hb_subtitle) - 1)
-                    for rec in chars:
-                        i, item, x, y, prev = rec
-                        k = max(0.0, 1.0 - abs(i / last - center) / band)
-                        k = k * k * (3 - 2 * k)
-                        if k == 0.0 and prev == 0.0:
-                            continue
-                        rec[4] = k
-                        self.itemconfigure(item, fill=_mix(HEADER_SUBTITLE, "#FFFFFF", k))
-                        self.coords(item, x, y - self._hb_lift * k)
-                    self._hb_shimmer_busy = True
-            if not active and self._hb_shimmer_busy and chars:
-                for rec in chars:                                              # settle back to the resting look
-                    rec[4] = 0.0
-                    self.itemconfigure(rec[1], fill=HEADER_SUBTITLE)
-                    self.coords(rec[1], rec[2], rec[3])
-                self._hb_shimmer_busy = False
-            self._hb_shimmer_job = self.after(33 if active else 250, self._shimmer_tick)
+                while self._hb_shimmer_next <= now:
+                    self._hb_shimmer_next += cycle
+                try:
+                    minimized = self.winfo_toplevel().state() == "iconic"
+                except Exception:
+                    minimized = False
+                if self._hb_chars and not minimized:
+                    animate(("shimmer", id(self)), self._SHIMMER_SWEEP * 1000.0, self._shimmer_step,
+                            self._shimmer_rest, ease=_linear)
+            wait = int((self._hb_shimmer_next - now) * 1000.0)
+            self._hb_shimmer_job = self.after(max(16, min(250, wait)), self._shimmer_tick)
         except Exception:
             pass
+
+    def _shimmer_step(self, p):
+        """p runs 0..1 over one pass; a band of light sweeps across the subtitle letters."""
+        chars = self._hb_chars
+        if not chars:
+            return
+        p = p * p * (3 - 2 * p)                                   # ease in and out
+        band = self._SHIMMER_BAND
+        center = -band + (1.0 + 2 * band) * p
+        last = max(1, len(self._hb_subtitle) - 1)
+        for rec in chars:
+            i, item, x, y, prev = rec
+            k = max(0.0, 1.0 - abs(i / last - center) / band)
+            k = k * k * (3 - 2 * k)
+            if k == 0.0 and prev == 0.0:
+                continue
+            rec[4] = k
+            self.itemconfigure(item, fill=_mix(HEADER_SUBTITLE, "#FFFFFF", k))
+            self.coords(item, x, y - self._hb_lift * k)
+
+    def _shimmer_rest(self):
+        """Settles every letter back to its resting look at the end of a pass."""
+        for rec in self._hb_chars or ():
+            rec[4] = 0.0
+            self.itemconfigure(rec[1], fill=HEADER_SUBTITLE)
+            self.coords(rec[1], rec[2], rec[3])
 
     def _layout_subtitle(self, font, pos, anchor, scale):
         """Places the subtitle letter by letter, at the same spot a single text item would occupy."""
@@ -1016,34 +1130,65 @@ class HeaderBanner(tk.Canvas):
 
 
 
+def _pill_mask(w, h, a, b, ss):
+    """Anti-aliased 'L' mask (w x h) of a horizontal pill spanning x = a..b with round ends (radius h/2). The pill may
+    stick out of the image. It is drawn ss times larger and box-filtered down, so its ends land on fractions of a pixel
+    instead of snapping to whole ones; that is what makes slow motion look continuous instead of stepping."""
+    W, H = w * ss, h * ss
+    big = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(big)
+    xa = int(math.floor(a * ss + 0.5))
+    xb = int(math.floor(b * ss + 0.5))
+    d.ellipse([xa, 0, xa + H - 1, H - 1], fill=255)
+    d.ellipse([xb - H, 0, xb - 1, H - 1], fill=255)
+    if xb - xa > H:
+        d.rectangle([xa + H // 2, 0, xb - H // 2, H - 1], fill=255)
+    try:
+        return big.reduce(ss)
+    except AttributeError:                          # Pillow < 7
+        return big.resize((w, h), Image.BOX)
+
+
 class SmoothProgressBar(tk.Canvas):
     """
     Drop-in replacement for CTkProgressBar (same slim rounded look) built for smoothness:
-      * one canvas item is moved per frame, instead of redrawing the whole rounded widget
-      * the position comes from the clock, not from a frame counter, so a slow frame (dragging the
-        window, switching monitors) never slows the motion down - it simply catches up
+      * the bar is drawn as ONE small anti-aliased image per frame (sub-pixel position, soft round ends), pasted into a
+        single reused PhotoImage: no stepping from whole-pixel canvas lines, and nothing is allocated per frame
+      * it runs on the shared 60 fps clock, so it moves in step with every other animation (one timer, one repaint)
+      * the position comes from the clock, not from a frame counter, so a slow frame never slows the motion down
+      * determinate values are chased with a critically damped spring: the bar glides toward a new target and keeps
+        its speed when the target moves again (no restart jerk every time a new stage is reported), never overshoots
+      * the sweep slides in from behind the track's rounded end and out through the other, instead of growing from nothing
       * nothing is drawn while the window is minimized
-    Supports configure(mode=, progress_color=, fg_color=), start(), stop() and set(value).
+    Supports configure(mode=, progress_color=, fg_color=), start(), stop(), set(value) and animate_to(value).
     """
-    _PERIOD = 1.25   # seconds for one sweep
-    _FRAME_MS = 33   # ~30 fps (Windows timers tick at ~15.6 ms, so 33 ms is a stable cadence)
+    _PERIOD = 0.95   # seconds for one sweep
+    _SS = 6          # supersampling of the pill edges
 
     def __init__(self, master, height=4, fg_color=SURFACE_BG, progress_color=INFO_COLOR,
                  bg=CARD_BG, mode="determinate"):
         super().__init__(master, width=10, height=max(2, int(round(height * widget_scale(master)))),
                          bg=bg, highlightthickness=0, bd=0)
         self._pb_h_u = height
+        self._pb_bg = bg
         self._pb_track_color = fg_color
         self._pb_color = progress_color
         self._pb_mode = mode
-        self._pb_value = 0.0
+        self._pb_value = 0.0         # what is on screen
+        self._pb_vel = 0.0           # its speed (value units per second) while it is chasing a target
+        self._pb_target = 0.0
+        self._pb_omega = 20.0        # spring stiffness of the current chase
+        self._pb_last_t = 0.0
         self._pb_running = False
-        self._pb_job = None
         self._pb_t0 = 0.0
         self._pb_size = (0, 0)
-        self._pb_track = None
-        self._pb_bar = None
+        self._pb_photo = None        # the one PhotoImage every frame is pasted into
+        self._pb_item = None
+        self._pb_base = None         # (key, RGB image of the empty track)
+        self._pb_tmask = None        # anti-aliased mask of the track's shape
+        self._pb_shown = None        # key of the frame currently on screen (an unchanged frame is not redrawn)
         self._pb_key = ("progress", id(self))
+        self._pb_loop_key = ("progress-sweep", id(self))
         self.bind("<Configure>", self._on_configure)
 
     # ---- CTkProgressBar-compatible API ----
@@ -1056,9 +1201,6 @@ class SmoothProgressBar(tk.Canvas):
             self._pb_track_color = kw.pop("fg_color")
         if kw:
             tk.Canvas.configure(self, **kw)
-        if self._pb_track is not None:
-            self.itemconfigure(self._pb_track, fill=self._pb_track_color)
-            self.itemconfigure(self._pb_bar, fill=self._pb_color)
         self._draw()
 
     config = configure
@@ -1066,19 +1208,22 @@ class SmoothProgressBar(tk.Canvas):
     def set(self, value):
         animate_cancel(self._pb_key)
         self._pb_value = max(0.0, min(1.0, float(value)))
+        self._pb_vel = 0.0
+        self._pb_target = self._pb_value
         self._draw()
 
     def animate_to(self, value, ms=320, from_value=None):
-        """Eases the determinate fill to `value` (used for the finish sweep)."""
+        """Glides the determinate fill to `value`, settling in about `ms` milliseconds (used for stage progress and the
+        finish sweep). Calling it again while it is moving keeps the current speed, so the motion never restarts."""
         value = max(0.0, min(1.0, float(value)))
-        start = self._pb_value if from_value is None else max(0.0, min(1.0, float(from_value)))
-        self._pb_value = start
-
-        def step(t):
-            self._pb_value = start + (value - start) * t
-            self._draw()
-
-        animate(self._pb_key, ms, step)
+        if from_value is not None:
+            self._pb_value = max(0.0, min(1.0, float(from_value)))
+            self._pb_vel = 0.0
+        self._pb_target = value
+        self._pb_omega = 13.0 / max(ms / 1000.0, 0.05)    # critically damped: within 0.1 % of the target in ~70 % of `ms`
+        if self._pb_key not in _anim["items"]:
+            self._pb_last_t = time.perf_counter()
+        animate_frames(self._pb_key, self._chase)
 
     def start(self):
         if self._pb_running:
@@ -1086,16 +1231,11 @@ class SmoothProgressBar(tk.Canvas):
         animate_cancel(self._pb_key)
         self._pb_running = True
         self._pb_t0 = time.perf_counter()
-        self._tick()
+        animate_frames(self._pb_loop_key, self._sweep_frame)
 
     def stop(self):
         self._pb_running = False
-        if self._pb_job is not None:
-            try:
-                self.after_cancel(self._pb_job)
-            except Exception:
-                pass
-            self._pb_job = None
+        animate_cancel(self._pb_loop_key)
 
     def rescale(self):
         """Re-applies the pixel height for the current DPI (see GradientButton.rescale)."""
@@ -1107,48 +1247,87 @@ class SmoothProgressBar(tk.Canvas):
             return
         self._pb_size = (e.width, e.height)
         w, h = e.width, e.height
-        r, y = h / 2.0, h / 2.0
-        if self._pb_track is None:
-            self._pb_track = self.create_line(r, y, w - r, y, width=h, capstyle="round", fill=self._pb_track_color)
-            self._pb_bar = self.create_line(r, y, r, y, width=h, capstyle="round", fill=self._pb_color, state="hidden")
+        if w < 8 or h < 2:
+            return
+        self._pb_photo = ImageTk.PhotoImage(Image.new("RGB", (w, h), _hex_to_rgb(self._pb_bg)))
+        if self._pb_item is None:
+            self._pb_item = self.create_image(0, 0, image=self._pb_photo, anchor="nw")
         else:
-            self.coords(self._pb_track, r, y, w - r, y)
-            self.itemconfigure(self._pb_track, width=h)
-            self.itemconfigure(self._pb_bar, width=h)
+            self.itemconfigure(self._pb_item, image=self._pb_photo)
+        self._pb_base = None
+        self._pb_shown = None
         self._draw()
 
-    def _tick(self):
-        self._pb_job = None
+    def _sweep_frame(self, elapsed):
         if not self._pb_running:
+            animate_cancel(self._pb_loop_key)
             return
-        try:
-            if self.winfo_viewable():
-                self._draw()
-            self._pb_job = self.after(self._FRAME_MS, self._tick)
-        except tk.TclError:  # window is being destroyed
-            self._pb_running = False
+        if self.winfo_viewable():
+            self._draw(elapsed)
 
-    def _draw(self):
-        if self._pb_bar is None:
+    def _chase(self, _elapsed):
+        """One frame of the spring that moves the fill toward its target (exact solution, so any frame time works)."""
+        now = time.perf_counter()
+        dt = now - self._pb_last_t
+        self._pb_last_t = now
+        target, w = self._pb_target, self._pb_omega
+        y0, v0 = self._pb_value - target, self._pb_vel
+        e = math.exp(-w * dt)
+        c = v0 + w * y0
+        y, v = (y0 + c * dt) * e, (v0 - w * c * dt) * e
+        if y0 * y < 0 or (abs(y) < 3e-4 and abs(v) < 4e-3):      # arrived (or about to cross): land exactly on it
+            self._pb_value, self._pb_vel = target, 0.0
+            animate_cancel(self._pb_key)
+        else:
+            self._pb_value, self._pb_vel = max(0.0, min(1.0, target + y)), v
+        if self._pb_mode != "indeterminate":
+            self._draw()
+
+    def _track(self, w, h):
+        key = (w, h, self._pb_track_color, self._pb_bg)
+        if self._pb_base is None or self._pb_base[0] != key:
+            self._pb_tmask = _pill_mask(w, h, 0, w, self._SS)
+            base = Image.new("RGB", (w, h), _hex_to_rgb(self._pb_bg))
+            base.paste(_hex_to_rgb(self._pb_track_color), (0, 0), self._pb_tmask)
+            self._pb_base = (key, base)
+            self._pb_shown = None
+        return self._pb_base[1]
+
+    def _geometry(self, w, h, t=None):
+        """(a, b): where the coloured pill starts and ends, in pixels. Either end can lie outside the track."""
+        if self._pb_mode == "indeterminate":
+            if t is None:
+                t = time.perf_counter() - self._pb_t0
+            seg = max(w * 0.35, h * 2.0)                  # length of the moving segment
+            phase = (t / self._PERIOD) % 1.0
+            phase += (phase * phase * (3.0 - 2.0 * phase) - phase) * 0.35  # light ease in/out: keeps moving, no long pause off-screen
+            head = phase * (w + seg)                      # slides in from behind the left end, out past the right one
+            return head - seg, head
+        b = self._pb_value * (w + h)                      # at 1.0 the round tip is just past the track's end
+        return b - (w + 2 * h), b                         # the fill's left end always stays hidden
+
+    def _compose(self, w, h, a, b):
+        base = self._track(w, h)
+        if b <= 0.05 or a >= w:
+            return base
+        mask = ImageChops.darker(_pill_mask(w, h, a, b, self._SS), self._pb_tmask)   # clipped to the track's rounded shape
+        frame = base.copy()
+        frame.paste(_hex_to_rgb(self._pb_color), (0, 0), mask)
+        return frame
+
+    def _draw(self, t=None):
+        if self._pb_photo is None:
             return
         w, h = self._pb_size
         if w < 8 or h < 2:
             return
-        r, y = h / 2.0, h / 2.0
-        span = max(w - h, 1)                        # travel of the pill's centre line
-        if self._pb_mode == "indeterminate":
-            seg = max(span * 0.35, float(h))        # length of the moving segment
-            phase = ((time.perf_counter() - self._pb_t0) / self._PERIOD) % 1.0
-            phase += (phase * phase * (3.0 - 2.0 * phase) - phase) * 0.7   # ease in/out: lingers off-screen, glides through
-            head = phase * (span + seg)             # slides in from the left, out through the right
-            a, b = max(head - seg, 0.0), min(head, float(span))
-        else:
-            a, b = 0.0, span * self._pb_value
-        if b - a < 0.5:
-            self.itemconfigure(self._pb_bar, state="hidden")
+        a, b = self._geometry(w, h, t)
+        self._track(w, h)
+        key = (round(a, 2), round(b, 2), self._pb_color, self._pb_base[0])
+        if key == self._pb_shown:
             return
-        self.coords(self._pb_bar, r + a, y, r + b, y)
-        self.itemconfigure(self._pb_bar, state="normal")
+        self._pb_shown = key
+        self._pb_photo.paste(self._compose(w, h, a, b))
 
 
 # ======================================================================
@@ -1755,7 +1934,7 @@ def _pulse_log_line():
             tb.tag_configure("fresh", background=_mix(LOG_FRESH_BG, LOG_BG, t))
 
         step(0.0)
-        animate("logfresh", 750, step, lambda: tb.tag_remove("fresh", "1.0", "end"))
+        animate("logfresh", 750, step, lambda: tb.tag_remove("fresh", "1.0", "end"), min_ms=HEAVY_FRAME_MS)
     except Exception:
         pass
 
@@ -1769,7 +1948,9 @@ def log_message(message, level=None, continued=False):
             timestamp = datetime.datetime.now().strftime("%I:%M:%S %p")
 
             tag = "normal"
-            if any(w in message for w in ["Error", "Missing", "KeyError"]):
+            if message.startswith("Warning"):
+                tag = "warning"
+            elif any(w in message for w in ["Error", "Missing", "KeyError"]):
                 tag = "error"
             elif any(w in message for w in ["Success", "Opened", "loaded", "Saved", "consolidated", "copied"]):
                 tag = "success"
@@ -1912,7 +2093,7 @@ def set_banner(text, color):
         live_status_banner.configure(text_color=fx["text"])
         operation_card.configure(border_color=fx["border"])
 
-    animate("banner", 240, step)
+    animate("banner", 150, step, min_ms=HEAVY_FRAME_MS)
 
 
 def set_title(suffix=None):
@@ -1934,7 +2115,7 @@ def set_progress(state):
         progress.configure(mode="determinate")
         if state == "success":
             # continue from the current position (no reset to empty), fill up and fade blue -> green together
-            ms = 160 if _run_flags["fast"] else 380
+            ms = 140 if _run_flags["fast"] else 260
             progress.animate_to(1.0, ms)
             animate("progcolor", ms, lambda t: progress.configure(progress_color=_mix(INFO_COLOR, SUCCESS_COLOR, t)))
         elif state == "error":
@@ -1976,7 +2157,7 @@ def _fade_step(i, badge, title, target, pop):
         badge.configure(fg_color=shown, text_color=fg)
         title.configure(text_color=tc)
 
-    animate(("step", i), 260, step)
+    animate(("step", i), 160, step, min_ms=HEAVY_FRAME_MS)
 
 
 def refresh_steps():
@@ -2043,7 +2224,7 @@ def _advance_progress():
             progress.stop()
             progress.configure(mode="determinate")
             progress.set(0)
-        progress.animate_to(frac, 260)
+        progress.animate_to(frac, 200)
     except Exception:
         pass
 
@@ -2127,7 +2308,7 @@ def _show_result_chips(row_count, elapsed, stats):
             for w, (_, bg, fg) in zip(_chip_widgets, chips):
                 w.configure(fg_color=_mix(CARD_BG, bg, t), text_color=_mix(CARD_BG, fg, t))
 
-        animate("chips", 320, step)
+        animate("chips", 200, step, min_ms=HEAVY_FRAME_MS)
     except Exception:
         pass
 
@@ -2190,7 +2371,7 @@ def _lower_priority():
         pass
 
 
-def _worker_entry(module_name, func_name, file_path, result_q, extra_path=None):
+def _worker_entry(module_name, func_name, file_path, result_q, extra_path=None, options=None):
     """Entry point of the worker process. Imports the cleaner here, so the UI process never loads pandas."""
     try:
         if sys.stdout is None:
@@ -2206,6 +2387,8 @@ def _worker_entry(module_name, func_name, file_path, result_q, extra_path=None):
                 kwargs["progress"] = lambda text: result_q.put(("progress", str(text), time.time()))
             if extra_path and "retail_path" in params:   # two-file cleaners (Meta Ads + retail sales)
                 kwargs["retail_path"] = extra_path
+            if options and "options" in params:          # Brand-Model Cleaner: MoM / WoW date selection
+                kwargs["options"] = options
         except (TypeError, ValueError):
             pass
         result = cleaner_func(file_path, **kwargs)
@@ -2302,7 +2485,7 @@ def _cleaner_available(c):
 
 def _enable_cleaner(b, c, pulse=False):
     b.configure(state="normal", fg_color=c["color"], hover_color=c["hover"],
-                border_color=c["accent"], text=c["label"])
+                border_color=c["accent"], text=c["label"], busy=False)
     if pulse:
         b.pulse()
 
@@ -2326,7 +2509,7 @@ def set_cleaners_enabled(enabled, except_btn=None, stagger=False):
             else:
                 _enable_cleaner(b, c)
         else:
-            b.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED)
+            b.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED, busy=False)
 
 
 def _finish_common():
@@ -2339,12 +2522,21 @@ def _finish_common():
         except Exception:
             pass
         animation_job = None
-    set_cleaners_enabled(True)
-    upload_btn.configure(state="normal")
-    cancel_btn.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED, hover_flow=True)
-    _reset_cancel_slot()
+
+    def _safe(fn, *args, **kwargs):
+        # One failing widget must never skip the steps after it, or the caller's result handling.
+        try:
+            fn(*args, **kwargs)
+        except Exception:
+            log_message("Error: UI reset step failed: " + traceback.format_exc().strip().splitlines()[-1], level="error")
+
+    _safe(set_cleaners_enabled, True)
+    _safe(upload_btn.configure, state="normal")
+    # cancel_btn is a plain CTkButton: it has no hover_pulse / busy options (those are GradientButton-only)
+    _safe(cancel_btn.configure, state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED)
+    _safe(_reset_cancel_slot)
     if getattr(app, "selected_path", None):
-        clear_btn.configure(state="normal")
+        _safe(clear_btn.configure, state="normal")
 
 
 def _clean_key(file_path, cleaner_label, extra_path=None):
@@ -2364,7 +2556,8 @@ def warn_already_cleaned(cleaner_label):
     set_banner(f"Already cleaned this file with {cleaner_label}", WARNING_COLOR)
 
 
-def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_color, force=False, extra_path=None):
+def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_color, force=False, extra_path=None,
+                        options=None, options_label=None):
     """Runs a cleaner ((module_name, function_name)) in a worker process with live updates and real cancellation."""
     global start_time, dot_count, _banner_secs, _stage_text, _typical_text, _stage_n, _stage_expected
     if getattr(app, 'is_processing', False):
@@ -2386,6 +2579,8 @@ def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_col
     else:
         log_message(f"Processing file on '{file_name}' using {base_text}...")
 
+    if options_label:
+        log_message(f"Date selection: {options_label}")
     app.current_size_mb = _input_size_mb([app.selected_path, extra_path])
     _est = estimate_seconds(base_text, app.current_size_mb)
     _typical_text = _approx_duration(_est) if _est else ""
@@ -2406,7 +2601,7 @@ def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_col
     set_title(f"Running {base_text}…")
 
     set_cleaners_enabled(False, except_btn=button)
-    button.configure(fg_color=SURFACE_BG, hover_color=SURFACE_BG)
+    button.configure(fg_color=default_color, hover_color=hover_color, busy=True)   # its own colours, rolling
     refresh_steps()
 
     dot_count = 0
@@ -2419,7 +2614,7 @@ def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_col
 
     try:
         result_q = _ctx.Queue()
-        proc = _ctx.Process(target=_worker_entry, args=(cleaner_ref[0], cleaner_ref[1], app.selected_path, result_q, extra_path), daemon=True)
+        proc = _ctx.Process(target=_worker_entry, args=(cleaner_ref[0], cleaner_ref[1], app.selected_path, result_q, extra_path, options), daemon=True)
         proc.start()
     except Exception:
         handle_error(traceback.format_exc(), button, base_text, default_color, hover_color)
@@ -2583,13 +2778,57 @@ class _FLASHWINFO(ctypes.Structure):
                 ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
 
 
+_BELL_WAV = None
+
+
+def _bell_wav():
+    """A soft bell, synthesised once (a few decaying partials, ~1.4 s) and kept as WAV bytes in memory."""
+    global _BELL_WAV
+    if _BELL_WAV is None:
+        import io, wave, struct
+        rate, dur = 22050, 1.4
+        partials = ((1320.0, 1.0, 3.0), (2640.0, 0.45, 4.2), (3960.0, 0.22, 6.0), (5280.0, 0.10, 8.5))  # Hz, level, decay
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            frames = bytearray()
+            for i in range(int(rate * dur)):
+                t = i / rate
+                v = sum(a * math.exp(-d * t) * math.sin(2 * math.pi * f * t) for f, a, d in partials)
+                v *= min(1.0, t / 0.004) * 0.60          # 4 ms attack so it does not click
+                frames += struct.pack("<h", int(max(-1.0, min(1.0, v)) * 32767))
+            w.writeframes(bytes(frames))
+        _BELL_WAV = buf.getvalue()
+    return _BELL_WAV
+
+
+DING_FILE = os.path.join("sounds", "oven-ding.mp3")   # your own sound; looked up next to app.py / inside the .exe
+
+
+def _play_ding():
+    """Plays sounds/oven-ding.mp3 through Windows' built-in media player (MCI): no extra package, and mp3 works.
+    Returns True when it started, False when the file is missing or Windows could not play it."""
+    path = resource_path(DING_FILE)
+    if sys.platform != "win32" or not os.path.isfile(path):
+        return False
+    try:
+        mci = ctypes.windll.winmm.mciSendStringW
+        mci("close ding", None, 0, None)                       # a previous ding may still be open
+        if mci(f'open "{path}" type mpegvideo alias ding', None, 0, None) != 0:
+            return False
+        mci("setaudio ding volume to 1000", None, 0, None)     # full volume (0-1000)
+        return mci("play ding", None, 0, None) == 0            # returns at once; the sound plays on its own
+    except Exception:
+        return False
+
+
 def notify_done(kind, elapsed):
-    """When a run ends while the window is in the background, flash the taskbar button until it is
-    focused and play a system sound. A run you were watching only gets the sound, and only if it was long."""
+    """A finished run plays sounds/oven-ding.mp3 (or the built-in bell if that file is missing). When the window is in the background the taskbar button also flashes until it is
+    focused. Warnings and errors keep their system sounds, and only when you were away or the run was long."""
     try:
         away = app.state() == "iconic" or app.focus_displayof() is None
-        if not away and elapsed < 20:
-            return
         if sys.platform == "win32":
             if away:
                 user32 = ctypes.windll.user32
@@ -2599,10 +2838,20 @@ def notify_done(kind, elapsed):
                                    0x2 | 0xC, 0, 0)  # FLASHW_TRAY | FLASHW_TIMERNOFG
                 user32.FlashWindowEx(ctypes.byref(info))
             if winsound is not None:
+                if kind == "success":
+                    if _play_ding():
+                        return
+                    try:                          # no mp3 found: the built-in bell instead
+                        winsound.PlaySound(_bell_wav(), winsound.SND_MEMORY | winsound.SND_ASYNC)
+                        return
+                    except Exception:
+                        pass                      # fall back to the system sound below
+                elif not away and elapsed < 20:
+                    return
                 winsound.MessageBeep({"success": winsound.MB_ICONASTERISK,
                                       "warning": winsound.MB_ICONEXCLAMATION,
                                       "error": winsound.MB_ICONHAND}.get(kind, winsound.MB_OK))
-        else:
+        elif kind == "success" or away or elapsed >= 20:
             app.bell()
     except Exception:
         pass
@@ -2980,6 +3229,9 @@ def _pending_store_rows(rows):
     return False
 
 
+_sniff_fail = {}   # path -> why the columns could not be read (written by the sniff thread, shown by the UI)
+
+
 def _sniff_file(path, on_step=None):
     """(kind, modules) from the first rows only. kind: 'meta', 'retail', 'other' (readable, neither) or 'unreadable'.
     modules: the single-file cleaners this file's columns fit, or None when the columns cannot be checked.
@@ -3017,8 +3269,10 @@ def _sniff_file(path, on_step=None):
                 return (kind or "other"), modules
             finally:
                 wb.close()
-    except Exception:
+    except Exception as e:
+        _sniff_fail[path] = f"{type(e).__name__}: {e}"
         return "unreadable", None
+    _sniff_fail[path] = "this file type cannot be checked; use .xlsx, .xlsm or .csv"
     return "unreadable", None          # legacy .xls and anything else: columns cannot be checked here
 
 
@@ -3175,8 +3429,11 @@ def _apply_file_check(paths, kinds, modules=None):
             log_message(f"Warning: {msg}")
             set_banner("This looks like a Meta Ads export — see the Activity Log.", WARNING_COLOR)
         elif mods is None:
-            log_message("The file's columns could not be checked here, so every single-file cleaner is left available.")
-            set_banner("File ready — choose a cleaner in step 2.", MUTED_TEXT)
+            why = _sniff_fail.get(paths[0])
+            log_message(f"Warning: the columns of “{Path(paths[0]).name}” could not be checked"
+                        + (f" ({why})" if why else "")
+                        + ". Every single-file cleaner is left available, so choose the one that fits the file.")
+            set_banner("Columns could not be checked — see the Activity Log.", WARNING_COLOR)
         elif not mods:
             log_message(f"Warning: no cleaner recognises the columns of “{Path(paths[0]).name}”. Each cleaner needs:")
             for c in singles:
@@ -3258,7 +3515,7 @@ def upload_file(_event=None):
     filenames = filedialog.askopenfilenames(
         title="Select Retail File  (Ctrl+click two files for the Meta Ads Cleaner)",
         initialdir=initial if initial and os.path.isdir(initial) else None,
-        filetypes=(("Excel Files", "*.xlsx *.xls"), ("CSV Files", "*.csv"), ("Text Files", "*.txt"), ("All Files", "*.*"))
+        filetypes=(("Excel Files", "*.xlsx *.xlsm *.xls"), ("CSV Files", "*.csv"), ("Text Files", "*.txt"), ("All Files", "*.*"))
     )
     if isinstance(filenames, str):          # some Tk builds return one string
         filenames = app.tk.splitlist(filenames)
@@ -3305,9 +3562,9 @@ def _open_path(path):
     if sys.platform == "win32":
         os.startfile(path)
     elif sys.platform == "darwin":
-        os.system(f"open '{path}'")
+        subprocess.Popen(["open", str(path)])
     else:
-        os.system(f"xdg-open '{path}'")
+        subprocess.Popen(["xdg-open", str(path)])
 
 
 def open_cleaned_file():
@@ -3953,6 +4210,306 @@ def _explain_unavailable(c):
     set_banner("Can't run this cleaner on the loaded file — see the Activity Log.", WARNING_COLOR)
 
 
+_UI_DATE_FORMATS = ("%m/%d/%Y", "%m-%d-%Y", "%Y-%m-%d", "%m/%d/%y")
+
+
+def _parse_ui_date(text):
+    """'' -> None; a date typed as MM/DD/YYYY (or YYYY-MM-DD) -> 'YYYY-MM-DD'; anything else raises ValueError."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for fmt in _UI_DATE_FORMATS:
+        try:
+            return datetime.datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    raise ValueError(f"“{text}” is not a date. Use MM/DD/YYYY, for example 11/01/2026.")
+
+
+def _fmt_ui_date(iso):
+    return datetime.datetime.strptime(iso, "%Y-%m-%d").strftime("%m/%d/%Y")
+
+
+class DatePickerField(ctk.CTkFrame):
+    """A date entry (MM/DD/YYYY) with a calendar button that opens a small month picker."""
+
+    def __init__(self, master, owner, **kw):
+        super().__init__(master, fg_color="transparent", **kw)
+        self._owner = owner
+        self.grid_columnconfigure(0, weight=1)
+        self.entry = ctk.CTkEntry(self, font=("Segoe UI", 11), height=30, corner_radius=7, fg_color=SURFACE_BG,
+                                  border_color=BORDER_COLOR, border_width=1, text_color=WHITE,
+                                  placeholder_text="MM/DD/YYYY")
+        self.entry.grid(row=0, column=0, sticky="ew")
+        self.btn = ctk.CTkButton(self, text="📅", width=34, height=30, corner_radius=7, fg_color=SURFACE_BG,
+                                 hover_color="#334155", text_color=WHITE, font=("Segoe UI Emoji", 12),
+                                 command=self._open_calendar)
+        self.btn.grid(row=0, column=1, padx=(6, 0))
+
+    def get(self):
+        return self.entry.get()
+
+    def set(self, iso):
+        self.entry.delete(0, "end")
+        if iso:
+            self.entry.insert(0, _fmt_ui_date(iso))
+
+    def _current(self):
+        try:
+            iso = _parse_ui_date(self.entry.get())
+            if iso:
+                return datetime.datetime.strptime(iso, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+        return datetime.date.today()
+
+    def _open_calendar(self):
+        import calendar as _cal
+        cur = self._current()
+        state = {"y": cur.year, "m": cur.month}
+        pop = ctk.CTkToplevel(self._owner)
+        pop.withdraw()
+        pop.title("Pick a date")
+        pop.resizable(False, False)
+        pop.configure(fg_color=NAVY_BLUE)
+        pop.transient(self._owner)
+        head = ctk.CTkFrame(pop, fg_color="transparent")
+        head.pack(fill="x", padx=12, pady=(12, 6))
+        head.grid_columnconfigure(1, weight=1)
+        title = ctk.CTkLabel(head, text="", font=("Segoe UI", 12, "bold"), text_color=WHITE)
+        title.grid(row=0, column=1)
+        grid = ctk.CTkFrame(pop, fg_color="transparent")
+        grid.pack(padx=12, pady=(0, 12))
+
+        def draw():
+            for w in grid.winfo_children():
+                w.destroy()
+            title.configure(text=f"{_cal.month_name[state['m']]} {state['y']}")
+            for i, d in enumerate(("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")):
+                ctk.CTkLabel(grid, text=d, width=34, font=("Segoe UI", 10, "bold"),
+                             text_color=MUTED_TEXT).grid(row=0, column=i, pady=(0, 2))
+            for r, week in enumerate(_cal.Calendar(firstweekday=6).monthdayscalendar(state["y"], state["m"]), 1):
+                for i, day in enumerate(week):
+                    if not day:
+                        continue
+                    picked = datetime.date(state["y"], state["m"], day) == cur
+                    ctk.CTkButton(grid, text=str(day), width=34, height=28, corner_radius=6,
+                                  fg_color=ACCENT_ORANGE if picked else SURFACE_BG,
+                                  hover_color=HOVER_ORANGE if picked else "#334155", text_color=WHITE,
+                                  font=("Segoe UI", 11), command=lambda d=day: choose(d)
+                                  ).grid(row=r, column=i, padx=1, pady=1)
+
+        def shift(delta):
+            m = state["m"] - 1 + delta
+            state["y"] += m // 12
+            state["m"] = m % 12 + 1
+            draw()
+
+        def choose(day):
+            self.set(datetime.date(state["y"], state["m"], day).strftime("%Y-%m-%d"))
+            pop.destroy()
+
+        for col, (txt, d) in ((0, ("‹", -1)), (2, ("›", 1))):
+            ctk.CTkButton(head, text=txt, width=30, height=26, corner_radius=6, fg_color=SURFACE_BG,
+                          hover_color="#334155", text_color=WHITE, font=("Segoe UI", 14, "bold"),
+                          command=lambda d=d: shift(d)).grid(row=0, column=col)
+        draw()
+        pop.bind("<Escape>", lambda e: pop.destroy())
+        pop.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 4
+        pop.geometry(f"+{x}+{y}")
+        pop.deiconify()
+        pop.lift()
+        try:
+            pop.grab_set()
+        except Exception:
+            pass
+
+
+def ask_brand_model_mode():
+    """Confirmation for the Brand-Model Cleaner: returns 'regular', 'mom', 'wow' or None (cancelled)."""
+    if getattr(app, "_dialog_open", False):
+        return None
+    app._dialog_open = True
+    dialog = ctk.CTkToplevel(app)
+    dialog.withdraw()
+    try:
+        tk.Wm.wm_attributes(dialog, "-alpha", 0.0)
+    except Exception:
+        pass
+    dialog.title("Confirm Action")
+    dialog.resizable(False, False)
+    dialog.configure(fg_color=NAVY_BLUE)
+    try:
+        dialog.iconbitmap(str(resource_path(os.path.join("assets", "strat_data_cleaner.ico"))))
+    except Exception:
+        pass
+    dialog.transient(app)
+    result = [None]
+
+    def _close(value):
+        if getattr(dialog, "_done", False):
+            return
+        dialog._done = True
+        result[0] = value
+        dialog.destroy()
+
+    ctk.CTkLabel(dialog, text="Brand-Model Cleaner", font=("Segoe UI", 14, "bold"), text_color=WHITE,
+                 anchor="w").pack(fill="x", padx=24, pady=(20, 4))
+    ctk.CTkLabel(dialog, text="What is this cleaning for?", font=("Segoe UI", 12), text_color=LOG_TEXT,
+                 anchor="w").pack(fill="x", padx=24, pady=(0, 10))
+    box = ctk.CTkFrame(dialog, fg_color="transparent")
+    box.pack(fill="x", padx=24, pady=(0, 8))
+    box.grid_columnconfigure((0, 1, 2), weight=1, uniform="bmmode")
+    reg = GradientButton(box, text="Regular", font=("Segoe UI", 12, "bold"), fg_color=ACCENT_ORANGE,
+                         hover_color=HOVER_ORANGE, gradient_to=ACCENT_GRADIENT_END, corner_radius=8, height=38,
+                         command=lambda: _close("regular"), bg=NAVY_BLUE)
+    reg.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+    for col, (txt, val) in enumerate((("MoM", "mom"), ("WoW", "wow")), 1):
+        ctk.CTkButton(box, text=txt, font=("Segoe UI", 12, "bold"), fg_color=SURFACE_BG, hover_color="#334155",
+                      text_color=WHITE, corner_radius=8, height=38,
+                      command=lambda v=val: _close(v)).grid(row=0, column=col, sticky="ew", padx=5 if col == 1 else (5, 0))
+    ctk.CTkLabel(dialog, text="MoM and WoW ask for their dates in the next window.", font=("Segoe UI", 10),
+                 text_color=MUTED_TEXT, anchor="w").pack(fill="x", padx=24, pady=(0, 8))
+    ctk.CTkButton(dialog, text="Cancel", font=("Segoe UI", 11, "bold"), fg_color="transparent", hover_color=CANCEL_COLOR,
+                  text_color=MUTED_TEXT, corner_radius=8, height=30,
+                  command=lambda: _close(None)).pack(padx=24, pady=(0, 16))
+    dialog.bind("<Return>", lambda e: _close("regular"))
+    dialog.bind("<Escape>", lambda e: _close(None))
+    dialog.protocol("WM_DELETE_WINDOW", lambda: _close(None))
+    dialog.after(120, reg.focus_set)
+    _show_dialog_settled(dialog, 400, 236)
+    try:
+        dialog.grab_set()
+    except Exception:
+        pass
+    try:
+        dialog.wait_window()
+    finally:
+        app._dialog_open = False
+    return result[0]
+
+
+def ask_brand_model_dates(mode):
+    """Separate window with the date pickers for MoM or WoW. Returns (options, label) or None when cancelled.
+    Blank dates mean the whole file (options None). Wrong dates are reported inside the window."""
+    if getattr(app, "_dialog_open", False):
+        return None
+    app._dialog_open = True
+    wow = mode == "wow"
+    dialog = ctk.CTkToplevel(app)
+    dialog.withdraw()
+    try:
+        tk.Wm.wm_attributes(dialog, "-alpha", 0.0)
+    except Exception:
+        pass
+    dialog.title("WoW dates" if wow else "MoM dates")
+    dialog.resizable(False, False)
+    dialog.configure(fg_color=NAVY_BLUE)
+    try:
+        dialog.iconbitmap(str(resource_path(os.path.join("assets", "strat_data_cleaner.ico"))))
+    except Exception:
+        pass
+    dialog.transient(app)
+    result = [None]
+    state = {"done": False}
+
+    def _close(value):
+        if state["done"]:
+            return
+        state["done"] = True
+        result[0] = value
+        dialog.destroy()
+
+    ctk.CTkLabel(dialog, text="WoW Mode" if wow else "MoM Mode", font=("Segoe UI", 14, "bold"), text_color=WHITE,
+                 anchor="w").pack(fill="x", padx=24, pady=(20, 2))
+    hint = ("Weeks are 7 days long, counted from the start date: Nov W1, Nov W2, … Leave both blank to use the "
+            "whole file." if wow else
+            "Pick one date range per month. Rows outside both ranges are dropped. Leave all blank to use the "
+            "whole file.")
+    ctk.CTkLabel(dialog, text=hint, font=("Segoe UI", 11), text_color=MUTED_TEXT, wraplength=392, justify="left",
+                 anchor="w").pack(fill="x", padx=24, pady=(0, 10))
+
+    rows = ctk.CTkFrame(dialog, fg_color="transparent")
+    rows.pack(fill="x", padx=24)
+    rows.grid_columnconfigure((1, 3), weight=1, uniform="bmd")
+    fields = {}
+    specs = ((("Weeks from", "r1s", "r1e"),) if wow else
+             (("Month 1", "r1s", "r1e"), ("Month 2", "r2s", "r2e")))
+    for r, (label, ka, kb) in enumerate(specs):
+        ctk.CTkLabel(rows, text=label, font=("Segoe UI", 11, "bold"), text_color=WHITE, anchor="w",
+                     width=84).grid(row=r, column=0, sticky="w", pady=4)
+        fields[ka] = DatePickerField(rows, dialog)
+        fields[ka].grid(row=r, column=1, sticky="ew", pady=4)
+        ctk.CTkLabel(rows, text="to", font=("Segoe UI", 11), text_color=MUTED_TEXT).grid(row=r, column=2, padx=8)
+        fields[kb] = DatePickerField(rows, dialog)
+        fields[kb].grid(row=r, column=3, sticky="ew", pady=4)
+
+    err = ctk.CTkLabel(dialog, text="", font=("Segoe UI", 11), text_color=WARNING_COLOR, wraplength=392,
+                       justify="left", anchor="w")
+    err.pack(fill="x", padx=24, pady=(8, 0))
+
+    def submit(_e=None):
+        try:
+            box = {k: _parse_ui_date(f.get()) for k, f in fields.items()}
+            if wow:
+                start, end = box["r1s"], box["r1e"]
+                if start is None and end is None:
+                    return _close(("none", None))
+                if start and end and end < start:
+                    raise ValueError("The end date is before the start date.")
+                a = _fmt_ui_date(start) if start else "the first date in the file"
+                b = _fmt_ui_date(end) if end else "the last date in the file"
+                return _close(({"mode": "wow", "start": start, "end": end},
+                               f"WoW Mode, weeks counted from {a} to {b}"))
+            ranges = []
+            for n, (ka, kb) in enumerate((("r1s", "r1e"), ("r2s", "r2e")), 1):
+                start, end = box[ka], box[kb]
+                if start is None and end is None:
+                    continue
+                if start is None or end is None:
+                    raise ValueError(f"Month {n}: enter both a start and an end date.")
+                if end < start:
+                    raise ValueError(f"Month {n}: the end date is before the start date.")
+                ranges.append((start, end))
+            if not ranges:
+                return _close(("none", None))
+            shown = " and ".join(f"{_fmt_ui_date(a)} – {_fmt_ui_date(b)}" for a, b in ranges)
+            _close(({"mode": "mom", "ranges": ranges}, f"MoM Mode, {shown}"))
+        except ValueError as e:
+            err.configure(text=str(e))
+
+    btns = ctk.CTkFrame(dialog, fg_color="transparent")
+    btns.pack(fill="x", padx=24, pady=(10, 20))
+    btns.grid_columnconfigure((0, 1), weight=1)
+    ok = GradientButton(btns, text="Run cleaner", font=("Segoe UI", 12, "bold"), fg_color=ACCENT_ORANGE,
+                        hover_color=HOVER_ORANGE, gradient_to=ACCENT_GRADIENT_END, corner_radius=8, height=38,
+                        command=submit, bg=NAVY_BLUE)
+    ok.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+    ctk.CTkButton(btns, text="Cancel", font=("Segoe UI", 12, "bold"), fg_color=SURFACE_BG, hover_color=CANCEL_COLOR,
+                  text_color=WHITE, corner_radius=8, height=38,
+                  command=lambda: _close(None)).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+    dialog.bind("<Return>", submit)
+    dialog.bind("<Escape>", lambda e: _close(None))
+    dialog.protocol("WM_DELETE_WINDOW", lambda: _close(None))
+    _show_dialog_settled(dialog, 440, 260 if wow else 310)
+    try:
+        dialog.grab_set()
+    except Exception:
+        pass
+    try:
+        dialog.wait_window()
+    finally:
+        app._dialog_open = False
+    res = result[0]
+    if res is None:
+        return None
+    if res[0] == "none":
+        return (None, None)
+    return res
+
+
 def start_cleaner(c):
     """Confirms (unless turned off) and starts the chosen cleaner."""
     if getattr(app, "is_processing", False) or getattr(app, "_dialog_open", False):
@@ -3964,6 +4521,8 @@ def start_cleaner(c):
     name = Path(app.selected_path).name
     if extra:
         name = f"{name}” + “{Path(extra).name}"
+    options = options_label = None
+    is_bm = c["module"] == "brand_model_cleaner"
     force = False
     if already_cleaned(app.selected_path, c["label"], extra):
         if not custom_askyesno("Already cleaned",
@@ -3973,12 +4532,24 @@ def start_cleaner(c):
             warn_already_cleaned(c["label"])
             return
         force = True  # they just confirmed, so no second prompt
-    elif not app.skip_confirm:
+    if is_bm:
+        # The confirmation for this cleaner is the mode question itself (always asked: it decides the output)
+        bm_choice = ask_brand_model_mode()
+        if bm_choice is None:
+            log_message(f"{c['label']} cancelled before starting.")
+            return
+    elif not force and not app.skip_confirm:
         if not custom_askyesno("Confirm Action", f"Run the {c['label']} on “{name}”?"):
             log_message(f"{c['label']} cancelled before starting.")
             return
+    if is_bm and bm_choice in ("mom", "wow"):
+        picked = ask_brand_model_dates(bm_choice)
+        if picked is None:
+            log_message(f"{c['label']} cancelled before starting.")
+            return
+        options, options_label = picked
     run_cleaner_process((c["module"], c["func"]), c["btn"], c["label"], c["color"], c["hover"], force=force,
-                        extra_path=extra)
+                        extra_path=extra, options=options, options_label=options_label)
 
 
 # ======================================================================
@@ -4076,7 +4647,31 @@ if __name__ == "__main__":
     multiprocessing.freeze_support()
 
     lock_fixed_scale()
+    _hires_timer(True)                 # Windows: 1 ms timer ticks, so 60 fps frames arrive on time (released on close)
+    # Background threads (reading a file's columns, counting rows) share Python's GIL with the UI. At the default 5 ms
+    # switch interval every Tk call can wait up to 5 ms for the GIL while one of them runs, which shows up as the
+    # progress bar stuttering during a file check. A 1 ms interval keeps the UI thread responsive.
+    sys.setswitchinterval(0.001)
     app = ctk.CTk()
+
+    ERROR_LOG_PATH = Path.home() / ".strat_data_cleaner_error.log"
+
+    def _report_callback_exception(exc, val, tb):
+        """Tk swallows exceptions raised inside after()/event callbacks (a windowed exe has no console to show them).
+        Surface them in the Activity Log and keep the full traceback in a file."""
+        text = "".join(traceback.format_exception(exc, val, tb))
+        try:
+            with open(ERROR_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(f"--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  [{APP_VERSION}]\n{text}\n")
+        except Exception:
+            pass
+        try:
+            log_message("Error: internal error: " + text.strip().splitlines()[-1]
+                        + f"  (full traceback: {ERROR_LOG_PATH})", level="error")
+        except Exception:
+            pass
+
+    app.report_callback_exception = _report_callback_exception
 
     # Keep the real window invisible while the UI is built. It stays fully "alive" (mapped, measurable),
     # so every size/DPI calculation below behaves exactly as before; only the pixels are hidden.
@@ -4186,7 +4781,7 @@ if __name__ == "__main__":
 
     upload_btn = GradientButton(upload_card, text="Browse File", font=("Segoe UI", 12, "bold"),
                                 fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE, gradient_to=ACCENT_GRADIENT_END,
-                                text_color=WHITE, corner_radius=8, width=132, height=42, command=upload_file,hover_flow=True, bg=CARD_BG)
+                                text_color=WHITE, corner_radius=8, width=132, height=42, command=upload_file,hover_pulse=True, bg=CARD_BG)
     upload_btn.grid(row=0, column=0, padx=px(14), pady=px(14))
 
     file_label = ctk.CTkLabel(upload_card, text=FILE_PLACEHOLDER, font=("Segoe UI", 11),
@@ -4218,7 +4813,7 @@ if __name__ == "__main__":
             _upload_fx["cur"] = _mix(start, goal, t)
             upload_card.configure(border_color=_upload_fx["cur"])
 
-        animate("upload_border", 160, step)
+        animate("upload_border", 100, step, min_ms=HEAVY_FRAME_MS)
 
     def _upload_hover_check(_event=None):
         def check():
@@ -4255,7 +4850,7 @@ if __name__ == "__main__":
         "corner_radius": 10,
         "height": 48,
         "bg": NAVY_BLUE,
-        "hover_flow": True,      # gradient flows like RGB lighting while the pointer is over the button
+        "hover_pulse": True,      # the colour pulses while the pointer is over the button
     }
     _splash_step("Rendering buttons…", 0.50)
     cadence_btn = GradientButton(btn_frame, text="Cadence Cleaner", fg_color=CADENCE_COLOR, hover_color=CADENCE_HOVER,
@@ -4362,13 +4957,13 @@ if __name__ == "__main__":
 
     open_output_btn = GradientButton(output_frame, text="Open Cleaned File", font=("Segoe UI", 11, "bold"),
                                      fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER, gradient_to=OPEN_BTN_GRADIENT_END,
-                                     text_color=WHITE, corner_radius=8, height=40, hover_flow=True,state="disabled",
+                                     text_color=WHITE, corner_radius=8, height=40, hover_pulse=True,state="disabled",
                                      command=open_cleaned_file, bg=NAVY_BLUE)
     open_output_btn.grid(row=0, column=0, sticky="ew", padx=(0, px(6)))
 
     open_folder_btn = GradientButton(output_frame, text="Open Destination Folder", font=("Segoe UI", 11, "bold"),
                                      fg_color=OPEN_BTN_COLOR, hover_color=OPEN_BTN_HOVER, gradient_to=OPEN_BTN_GRADIENT_END,
-                                     text_color=WHITE, corner_radius=8, height=40, hover_flow=True,
+                                     text_color=WHITE, corner_radius=8, height=40, hover_pulse=True,
                                      command=open_destination_folder, bg=NAVY_BLUE)
     open_folder_btn.grid(row=0, column=1, sticky="ew", padx=(px(6), 0))
 
@@ -4964,6 +5559,7 @@ if __name__ == "__main__":
                 app.after_cancel(_anim["job"])
             _stop_worker()
         finally:
+            _hires_timer(False)
             app.destroy()
 
     app.protocol("WM_DELETE_WINDOW", on_close)

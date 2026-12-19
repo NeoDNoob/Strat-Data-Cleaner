@@ -358,21 +358,8 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     mask_zz = brand == "ZZ"
     if mask_zz.any():
         has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
-        
-        if "SALE_AMOUNT" in df.columns:
-            zero_price = pd.to_numeric(df["SALE_AMOUNT"], errors="coerce").fillna(0) == 0
-            to_remove_mask = mask_zz & has_paper_bag & zero_price
-            if to_remove_mask.any():
-                removed_rows = df[to_remove_mask].copy()
-                removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag with Zero Price"
-                audit_log.append(removed_rows)
-                df = df[~to_remove_mask].reset_index(drop=True)
-            
-            brand = df["BRAND"].fillna("").astype(str).str.strip()
-            long_desc = df["LONG_DESCRIPTION"].fillna("").astype(str)
-            mask_zz = brand == "ZZ"
-            has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
 
+        # Paper Bag rows are kept here; remove_zz_paper_bags() removes them at the very end of the run
         mask_rename = mask_zz & ~has_paper_bag
         if mask_rename.any():
             def get_first_word(desc: str) -> str:
@@ -381,6 +368,24 @@ def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
             df.loc[mask_rename, "BRAND"] = long_desc[mask_rename].apply(get_first_word)
 
     return df
+
+def remove_zz_paper_bags(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """
+    Final ZZ step. Runs once every other ZZ / interest / pairing / roll-up step is finished: any row that is
+    still brand ZZ and tagged Paper Bag is removed (whatever its price) and logged in the audit sheet.
+    """
+    if "BRAND" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
+        return df
+    is_zz = df["BRAND"].fillna("").astype(str).str.strip().str.upper().eq("ZZ")
+    has_paper_bag = df["LONG_DESCRIPTION"].fillna("").astype(str).str.contains("Paper Bag", case=False, na=False)
+    mask = is_zz & has_paper_bag
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    removed_rows["REMOVAL_REASON"] = "ZZ Brand Paper Bag"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
 
 PAIR_LATE_ENABLED = True        # second pass: match a leftover return to an EARLIER sale outside the normal window
 PAIR_LATE_MAX_DAYS = 366        # max days between the sale and the late return (None = no limit)
@@ -815,6 +820,27 @@ def build_interest_audit(interest_rows, sums_before, sums_after, price_col,
 EXCLUDED_STORES = ("ALLOCATION WAREHOUSE",)
 
 
+def remove_store_credits(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """
+    Removes Store Credit lines (brand or description "STORE CREDIT") and logs them in the audit sheet.
+    They are not sales, so they are taken out before interest, pairing and roll-up can touch them.
+    """
+    def squash(col: str) -> pd.Series:
+        if col not in df.columns:
+            return pd.Series("", index=df.index)
+        return df[col].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.upper()
+
+    mask = squash("BRAND").eq("STORE CREDIT")
+    for col in ("LONG_DESCRIPTION", "DESCRIPTION_1"):
+        mask |= squash(col).str.match(r"^STORE CREDIT\b")
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    removed_rows["REMOVAL_REASON"] = "Store Credit"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
+
 def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     """Removes every row whose STORE_NAME is an excluded store (see EXCLUDED_STORES) and logs those rows."""
     if "STORE_NAME" not in df.columns:
@@ -918,6 +944,9 @@ def process_existing_database(input_file_path: str, progress=None) -> tuple[int,
     # Allocation Warehouse is not a real store: its rows are removed up front (and logged in the audit sheet)
     df = remove_excluded_stores(df, audit_log)
 
+    say("Removing Store Credit lines…")
+    df = remove_store_credits(df, audit_log)
+
     say("Standardizing customers and brands…")
     df = fuzzy_normalize_customers(df, "CUSTOMER_NAME")
     df = clean_special_brands(df, audit_log)
@@ -1005,6 +1034,9 @@ def process_existing_database(input_file_path: str, progress=None) -> tuple[int,
     rows_before_rollup = len(df)
     df = roll_up_accessories(df, "SALE_AMOUNT")
     accessory_rows_merged = rows_before_rollup - len(df)
+
+    say("Removing ZZ Paper Bag lines…")
+    df = remove_zz_paper_bags(df, audit_log)
 
     zero_price_mask = df["SALE_AMOUNT"] == 0
     if zero_price_mask.any():

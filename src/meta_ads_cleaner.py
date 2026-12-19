@@ -161,6 +161,7 @@ def _read_source(path, progress):
         'Date': pd.to_datetime(df[lower['date']], errors='coerce'),
         'Campaign name': df[lower['campaign name']].astype(str),
         'Ad set name': df[lower['ad set name']].astype(str),
+        'Ad name': (df[lower['ad name']].fillna('').astype(str) if 'ad name' in lower else ''),
         'Cost': pd.to_numeric(df[lower['cost']], errors='coerce').fillna(0.0),
         'Conversations': pd.to_numeric(df[conv_col], errors='coerce').fillna(0.0),
     })
@@ -686,15 +687,16 @@ def _write_workbook(out_path, summary, daily, removed, kept, df, retail_data, re
     # ---- 1. Meta Cleaned Data: row-level rows that passed every check, tagged with Store and Brand
     wc = wb.active
     wc.title = 'Meta Cleaned Data'
-    sheet(wc, ['Date', 'Campaign name', 'Ad set name', 'Cost', 'Messaging conversations started', 'Store', 'Brand'],
-          [12, 58, 58, 14, 18, 34, 14])
-    tagged = kept.sort_values(['Store', 'Brand', 'Date', 'Campaign name', 'Ad set name'])
-    for date, camp, adset, cost, conv, store, brand in zip(tagged['Date'], tagged['Campaign name'], tagged['Ad set name'],
-                                                           tagged['Cost'], tagged['Conversations'], tagged['Store'],
-                                                           tagged['Brand']):
-        wc.append([date.to_pydatetime(), camp, adset, float(cost), float(conv), store, brand])
-    style(wc, {0: 'yyyy-mm-dd', 3: '#,##0.00', 4: '#,##0'})
-    wc.auto_filter.ref = f'A1:G{len(tagged) + 1}'
+    sheet(wc, ['Date', 'Campaign name', 'Ad set name', 'Ad name', 'Cost', 'Messaging conversations started', 'Store', 'Brand'],
+          [12, 58, 58, 40, 14, 18, 34, 14])
+    tagged = kept.sort_values(['Store', 'Brand', 'Date', 'Campaign name', 'Ad set name', 'Ad name'])
+    for date, camp, adset, ad, cost, conv, store, brand in zip(tagged['Date'], tagged['Campaign name'],
+                                                               tagged['Ad set name'], tagged['Ad name'],
+                                                               tagged['Cost'], tagged['Conversations'],
+                                                               tagged['Store'], tagged['Brand']):
+        wc.append([date.to_pydatetime(), camp, adset, ad, float(cost), float(conv), store, brand])
+    style(wc, {0: 'yyyy-mm-dd', 4: '#,##0.00', 5: '#,##0'})
+    wc.auto_filter.ref = f'A1:H{len(tagged) + 1}'
 
     # ---- 2. Retail Data: Date + Store + Brand + Tag + Customer, with the summed EXT_PRICE_W_TAX and the distinct
     #         online transaction count (Online rows only; blank on Offline rows). Not joined to the Meta Ads data.
