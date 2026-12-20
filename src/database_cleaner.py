@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
 from pathlib import Path
 from typing import Any, Optional
@@ -18,7 +19,8 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 # CONFIG & MAPPINGS
 # =========================================================
 
-OUTPUT_DIR = Path.home() / "Desktop" / "Cleaned Data"
+# The app can point this elsewhere through the STRAT_OUTPUT_DIR environment variable (same as the other cleaners).
+OUTPUT_DIR = Path(os.environ.get("STRAT_OUTPUT_DIR") or (Path.home() / "Desktop" / "Cleaned Data"))
 
 HEADER_SCAN_ROWS = 30
 MIN_HEADER_MATCHES = 5
@@ -52,9 +54,16 @@ PAIR_TOLERANCE_CENTS = 1        # allowed rounding difference (1 = 0.01) between
 PAIR_POOL_LIMIT = 20            # per customer, only the N closest-dated rows are combined (speed guard)
 PAIR_ITEM_COLUMNS = ("DESCRIPTION_1", "ITEM_CODE", "LONG_DESCRIPTION")  # item identity used to confirm same-basket returns/re-sales
 PAIR_GROUP_POOL_LIMIT = 10      # max lines per side considered for multi-line (N-to-M) basket matches
-IGNORED_CUSTOMER_NAMES = {      # shared/placeholder customers: never paired (edit to match your data)
+IGNORED_CUSTOMER_NAMES = {      # shared/placeholder customers: never paired or rolled up (edit to match your data)
     "", "NAN", "NONE", "N/A", "NA", "UNKNOWN", "GUEST", "WALK-IN", "WALK IN", "WALKIN",
     "CASH", "CASH CUSTOMER", "POS CUSTOMER",
+}
+# Brands the interest step must leave alone (compared ignoring case and extra spaces). Same rule as the Existing DB cleaner.
+IGNORED_INTEREST_BRANDS = {"UG INTEREST AMOUNT"}
+
+# Raw store names with a known typo -> the correct name (matched on the start of the name; same fix as the other cleaners).
+STORE_TYPO_FIXES = {
+    "ALTITUDE PIONER": "ALTITUDE PIONEER",
 }
 
 STORE_NAME_MAP = {
@@ -190,6 +199,16 @@ def format_date_columns(ws) -> None:
                 cell.number_format = DATE_DISPLAY_FORMAT
 
 
+def _add_table(ws, table_name: str, style: str) -> None:
+    """Excel table over a freshly written sheet. A table needs at least one data row to open cleanly in Excel, so a sheet
+    with only a header row (e.g. an audit log with nothing removed) is left as plain headers."""
+    if ws.max_row < 2:
+        return
+    table = Table(displayName=table_name, ref=f"A1:{get_column_letter(ws.max_column)}{ws.max_row}")
+    table.tableStyleInfo = TableStyleInfo(name=style, showRowStripes=True)
+    ws.add_table(table)
+
+
 def dates_for_excel(frame: pd.DataFrame) -> pd.DataFrame:
     """Return a copy whose date columns hold calendar dates only (no time-of-day) for Excel output."""
     frame = frame.copy()
@@ -261,7 +280,8 @@ def fuzzy_normalize_customers(df: pd.DataFrame, customer_col="CUSTOMER_NAME", th
     return df
 
 def roll_up_accessories(df: pd.DataFrame, price_col="EXT_PRICE_W_TAX") -> pd.DataFrame:
-    """Rolls up adapter, socket, or accessory values into the main high-value unit for the customer (vectorized)."""
+    """Rolls up adapter, socket, or accessory values into the main high-value unit for the customer (vectorized).
+    Shared/placeholder customers (IGNORED_CUSTOMER_NAMES) are never rolled up."""
     if "CUSTOMER_NAME" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
         return df
 
@@ -285,6 +305,8 @@ def roll_up_accessories(df: pd.DataFrame, price_col="EXT_PRICE_W_TAX") -> pd.Dat
     eligible = []
     for pos_i, (cust, val) in enumerate(zip(acc_cust, acc_val_list)):
         if not cust or cust == "NAN" or pd.isna(val) or val < 0:
+            continue
+        if str(cust).strip().upper() in IGNORED_CUSTOMER_NAMES:   # "WALK-IN" is many different people, not one customer
             continue
         eligible.append(pos_i)
     if not eligible:
@@ -397,40 +419,48 @@ def parse_date_value(value: Any) -> Optional[pd.Timestamp]:
     return None
 
 def clean_special_brands(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """
+    Brand masking (same rules in every cleaner):
+      JINKO             -> the brand written at the start of LONG_DESCRIPTION, spelled as it is elsewhere in the file
+                           (so "Raptor ..." becomes Raptor, not a second spelling "RAPTOR"); otherwise that first word upper-cased
+      "*" + Akaso desc  -> Akaso
+      anything PLAUD*   -> PlaudAi
+      ZZ                -> the first word of LONG_DESCRIPTION, except Paper Bags (removed at the end by remove_zz_paper_bags)
+    """
     if "BRAND" not in df.columns or "LONG_DESCRIPTION" not in df.columns:
         return df
 
-    brand = df["BRAND"].fillna("").astype(str).str.strip()
+    def brand_now() -> pd.Series:
+        return df["BRAND"].fillna("").astype(str).str.strip()
+
     long_desc = df["LONG_DESCRIPTION"].fillna("").astype(str)
 
-    mask_jinko = brand.str.upper() == "JINKO"
+    brand = brand_now()
+    mask_jinko = brand.str.upper().eq("JINKO")
     if mask_jinko.any():
-        def first_word_as_brand(desc: str) -> str:
-            words = str(desc).strip().split()
-            return words[0].upper() if words else "JINKO"
-        df.loc[mask_jinko, "BRAND"] = long_desc[mask_jinko].apply(first_word_as_brand)
+        known: dict = {}
+        for b in brand[~brand.str.upper().isin(["", "JINKO", "*", "ZZ"])].value_counts().index:   # most common spelling first
+            known.setdefault(b.casefold(), b)
+        first_word = long_desc[mask_jinko].str.split().str[0].fillna("")
+        resolved = first_word.map(lambda w: known.get(w.casefold()))
+        fallback = first_word.str.upper().where(first_word.ne(""), "JINKO")
+        df.loc[mask_jinko, "BRAND"] = resolved.fillna(fallback)
 
-    brand = df["BRAND"].fillna("").astype(str).str.strip()
-    mask_akaso = (brand == "*") & long_desc.str.contains("Akaso", case=False, na=False)
-    df.loc[mask_akaso, "BRAND"] = "Akaso"
-    
-    brand = df["BRAND"].fillna("").astype(str).str.strip()
-    mask_plaud = brand.str.upper() == "PLAUD"
-    df.loc[mask_plaud, "BRAND"] = "PlaudAi"
-    
-    brand = df["BRAND"].fillna("").astype(str).str.strip()
-    mask_zz = brand == "ZZ"
+    brand = brand_now()
+    df.loc[brand.eq("*") & long_desc.str.contains("Akaso", case=False, na=False), "BRAND"] = "Akaso"
+
+    brand = brand_now()
+    df.loc[brand.str.upper().str.contains("PLAUD", na=False), "BRAND"] = "PlaudAi"
+
+    brand = brand_now()
+    mask_zz = brand.str.upper().eq("ZZ")
     if mask_zz.any():
         has_paper_bag = long_desc.str.contains("Paper Bag", case=False, na=False)
 
         # Paper Bag rows are kept here; remove_zz_paper_bags() removes them at the very end of the run
         mask_rename = mask_zz & ~has_paper_bag
         if mask_rename.any():
-            def get_first_word(desc: str) -> str:
-                words = desc.strip().split()
-                return words[0].capitalize() if words else "ZZ"
-            df.loc[mask_rename, "BRAND"] = long_desc[mask_rename].apply(get_first_word)
-
+            df.loc[mask_rename, "BRAND"] = long_desc[mask_rename].map(lambda d: d.split()[0].capitalize() if d.split() else "ZZ")
     return df
 
 def remove_zz_paper_bags(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
@@ -867,6 +897,33 @@ def build_interest_audit(interest_rows, sums_before, sums_after, price_col,
 EXCLUDED_STORES = ("ALLOCATION WAREHOUSE",)
 
 
+# Store Credit lines are not sales (a voucher being issued or redeemed, not merchandise), so they are removed up front
+# and listed in the "Removal Audit Log". A line is Store Credit when its BRAND is "Store Credit", or its
+# LONG_DESCRIPTION / DESCRIPTION_1 starts with "Store Credit" (ignoring case, extra spaces, "-" / "_" and a plural "s").
+# This must run BEFORE brand masking: a "ZZ" brand store-credit line would otherwise be renamed to "Store".
+RE_STORE_CREDIT = r"STORE[\s_\-]*CREDITS?"
+
+
+def remove_store_credits(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """Removes Store Credit lines (see RE_STORE_CREDIT) and logs them in the audit sheet, before interest, pairing and roll-up."""
+    def squash(col: str) -> pd.Series:
+        if col not in df.columns:
+            return pd.Series("", index=df.index)
+        return df[col].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.upper()
+
+    mask = squash("BRAND").str.fullmatch(RE_STORE_CREDIT)
+    for col in ("LONG_DESCRIPTION", "DESCRIPTION_1"):
+        mask |= squash(col).str.match(rf"^{RE_STORE_CREDIT}\b")
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    if "RCPT_DATE" in removed_rows.columns:     # same parsed date the main sheet shows, even when called before date parsing
+        removed_rows["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in removed_rows["RCPT_DATE"]], errors="coerce")
+    removed_rows["REMOVAL_REASON"] = "Store Credit"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
+
 def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     """Removes every row whose STORE_NAME is an excluded store (see EXCLUDED_STORES) and logs those rows."""
     if "STORE_NAME" not in df.columns:
@@ -920,12 +977,17 @@ def date_range_label(dates):
 
 def process_database(input_file_path: str, progress=None) -> tuple[int, str, dict]:
     input_path = Path(input_file_path)
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input file not found:\n{input_path}")
     audit_log = []
     say = progress or (lambda _msg: None)   # stage messages shown live in the app
     say("Reading file…")
 
-    if input_path.suffix.lower() in [".xls", ".xlsx"]:
-        frames = pd.read_excel(input_path, sheet_name=None, header=None, dtype=object, engine="openpyxl", keep_default_na=False, na_values=[""])
+    suffix = input_path.suffix.lower()
+    if suffix in [".xls", ".xlsx", ".xlsm"]:
+        # openpyxl reads .xlsx/.xlsm only; an old .xls needs pandas' default (xlrd) engine
+        engine = "openpyxl" if suffix in (".xlsx", ".xlsm") else None
+        frames = pd.read_excel(input_path, sheet_name=None, header=None, dtype=object, engine=engine, keep_default_na=False, na_values=[""])
     else:
         with open(input_path, newline="", encoding="utf-8-sig", errors="replace") as f:
             rows = list(__import__('csv').reader(f))
@@ -964,6 +1026,9 @@ def process_database(input_file_path: str, progress=None) -> tuple[int, str, dic
     # Allocation Warehouse is not a real store: its rows are removed up front (and logged in the audit sheet)
     df = remove_excluded_stores(df, audit_log)
 
+    say("Removing Store Credit lines…")
+    df = remove_store_credits(df, audit_log)
+
     say("Standardizing customers and brands…")
     df = fuzzy_normalize_customers(df, "CUSTOMER_NAME")
     df = clean_special_brands(df, audit_log)
@@ -972,7 +1037,14 @@ def process_database(input_file_path: str, progress=None) -> tuple[int, str, dic
     lookup = {normalize_store_key(k): v for k, v in STORE_NAME_MAP.items()}
     standard = {normalize_store_key(v): v for v in STORE_NAME_MAP.values()}
     original_stores = df["STORE_NAME"]
-    keys = original_stores.map(lambda v: normalize_store_key(v) if isinstance(v, str) else None)
+    def _fix_typo(key):
+        if isinstance(key, str):
+            for wrong, correct in STORE_TYPO_FIXES.items():
+                if key.startswith(wrong):
+                    return correct + key[len(wrong):]
+        return key
+
+    keys = original_stores.map(lambda v: normalize_store_key(v) if isinstance(v, str) else None).map(_fix_typo)
     mapped = keys.map(lookup).where(lambda s: s.notna(), keys.map(standard))
     df["STORE_NAME"] = mapped.where(mapped.notna(), original_stores)
     unmapped_stores = sorted({str(v).strip() for v in original_stores[mapped.isna() & original_stores.notna()]})
@@ -1008,19 +1080,19 @@ def process_database(input_file_path: str, progress=None) -> tuple[int, str, dic
     if "ASSOCIATE" in df.columns:
         df["ASSOCIATE"] = df["ASSOCIATE"].map(clean_associate)
 
-    for col in NUMERIC_COLUMNS:
-        if col in df.columns:
-            stripped = df[col].map(lambda v: v.replace(",", "").strip() if isinstance(v, str) else v)
-            df[col] = pd.to_numeric(stripped, errors="coerce")
-
-    df = clean_special_brands(df, audit_log)
-
     say("Applying interest lines…")
-    interest_mask = (
-        df["BRAND"].str.contains("INTEREST", case=False, na=False) |
-        df["LONG_DESCRIPTION"].str.contains("INTEREST", case=False, na=False) |
-        df["DESCRIPTION_1"].str.contains("INTEREST", case=False, na=False)
+    def _has_interest(column: str) -> pd.Series:
+        if column not in df.columns:
+            return pd.Series(False, index=df.index)
+        return df[column].fillna("").astype(str).str.contains("INTEREST", case=False)
+
+    # Rows of an ignored brand (e.g. "UG Interest Amount") are never treated as interest lines.
+    ignored_brand = (
+        (df["BRAND"] if "BRAND" in df.columns else pd.Series("", index=df.index))
+        .fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.upper()
+        .isin(IGNORED_INTEREST_BRANDS)
     )
+    interest_mask = (_has_interest("BRAND") | _has_interest("LONG_DESCRIPTION") | _has_interest("DESCRIPTION_1")) & ~ignored_brand
 
     if interest_mask.any() and "RECEIPT_NO" in df.columns and "CUSTOMER_NAME" in df.columns:
         df["CUSTOMER_NAME"] = df["CUSTOMER_NAME"].fillna("")
@@ -1107,16 +1179,9 @@ def process_database(input_file_path: str, progress=None) -> tuple[int, str, dic
         # Format the sheets in place while the workbook is still open: no second load and no second save of the file.
         say("Formatting workbook…")
         ws_main = writer.sheets["Cleaned Database Data"]
-        table_range = f"A1:{get_column_letter(ws_main.max_column)}{ws_main.max_row}"
-        tab_main = Table(displayName="DatabaseCleanTable", ref=table_range)
-        tab_main.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
-        ws_main.add_table(tab_main)
-
+        _add_table(ws_main, "DatabaseCleanTable", "TableStyleMedium2")
         ws_audit = writer.sheets["Removal Audit Log"]
-        audit_table_range = f"A1:{get_column_letter(ws_audit.max_column)}{ws_audit.max_row}"
-        tab_audit = Table(displayName="RemovalAuditTable", ref=audit_table_range)
-        tab_audit.tableStyleInfo = TableStyleInfo(name="TableStyleMedium7", showRowStripes=True)
-        ws_audit.add_table(tab_audit)
+        _add_table(ws_audit, "RemovalAuditTable", "TableStyleMedium7")
 
         format_date_columns(ws_main)
         format_date_columns(ws_audit)

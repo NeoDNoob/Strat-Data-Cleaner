@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.19.35"
+APP_VERSION = "v3.19.36"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1379,7 +1379,24 @@ def _parse_version(text):
 
 
 def _pick_asset(assets):
-    """The Windows build: an .exe asset (the one with 'win' in its name if there are several)."""
+    """The build for this computer. Windows: an .exe (the one with 'win' in its name if there are several).
+    macOS: a .zip of the .app (made with `ditto -c -k --keepParent`) or a .dmg, preferring one named for mac and for
+    this Mac's chip (arm64 / x86_64 / intel) when the release has several."""
+    if sys.platform == "darwin":
+        arm = os.uname().machine.lower() in ("arm64", "aarch64")
+        best, best_score = None, -99
+        for a in assets:
+            n = (a.get("name") or "").lower()
+            if not n.endswith((".zip", ".dmg")) or "win" in n.replace("darwin", "") or "linux" in n:
+                continue
+            score = (4 if any(k in n for k in ("mac", "darwin", "osx")) else 0) + (1 if n.endswith(".zip") else 0)
+            has_arm = any(k in n for k in ("arm64", "aarch64", "apple-silicon", "apple_silicon"))
+            has_intel = any(k in n for k in ("x86_64", "x64", "intel", "amd64"))
+            if has_arm or has_intel:
+                score += 2 if (has_arm if arm else has_intel) and not (has_arm and has_intel) else -3
+            if score > best_score:
+                best, best_score = a, score
+        return best
     exes = [a for a in assets if (a.get("name") or "").lower().endswith(".exe")]
     for a in exes:
         if "win" in a["name"].lower():
@@ -1426,9 +1443,30 @@ def _explain_net_error(exc):
     return type(exc).__name__
 
 
+def _mac_bundle():
+    """The running .app bundle of the packaged macOS app, or None (running from source, or not on a Mac)."""
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return None
+    for parent in Path(sys.executable).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
 def can_self_update():
-    """Only the packaged Windows exe can replace itself; everything else just opens the release page."""
-    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+    """The packaged Windows exe and the packaged macOS .app can replace themselves; running from source just opens
+    the release page."""
+    if sys.platform == "win32":
+        return bool(getattr(sys, "frozen", False))
+    return _mac_bundle() is not None
+
+
+def _cache_asset_fits(cache):
+    """A cached answer made by an older version of the app on a Mac may have picked the Windows .exe: ask again."""
+    if sys.platform != "darwin":
+        return True
+    name = str((cache.get("asset") or {}).get("name") or "").lower()
+    return not name or name.endswith((".zip", ".dmg"))
 
 
 def check_for_update(force=False):
@@ -1438,7 +1476,7 @@ def check_for_update(force=False):
     try:
         current = _parse_version(APP_VERSION)
         cache = load_config().get("update_check") or {}
-        if (not force and cache.get("version") and
+        if (not force and cache.get("version") and _cache_asset_fits(cache) and
                 time.time() - float(cache.get("t", 0)) < UPDATE_CACHE_HOURS * 3600):
             info, fresh = cache, False
         else:
@@ -1480,7 +1518,7 @@ def check_for_update(force=False):
 
 
 def download_update(asset, dest, progress_cb=None):
-    """Download the release asset to dest and verify it (size, SHA-256 when GitHub provides it, 'MZ' header).
+    """Download the release asset to dest and verify it (size, SHA-256 when GitHub provides it, file header).
     Raises on any problem; the caller deletes the partial file."""
     total = int(asset.get("size") or 0)
     sha = hashlib.sha256()
@@ -1501,15 +1539,99 @@ def download_update(asset, dest, progress_cb=None):
     want = (asset.get("sha256") or "").lower()
     if want and sha.hexdigest().lower() != want:
         raise IOError("the downloaded file failed its checksum")
+    lower = str(dest).lower()
     with open(dest, "rb") as f:
-        if f.read(2) != b"MZ":
-            raise IOError("the downloaded file is not a Windows program")
+        head = f.read(4)
+    if lower.endswith(".zip"):
+        if head[:2] != b"PK":
+            raise IOError("the downloaded file is not a zip archive")
+    elif not lower.endswith(".dmg") and head[:2] != b"MZ":      # a .dmg has no reliable header; size + checksum cover it
+        raise IOError("the downloaded file is not a Windows program")
+
+
+def _find_app(root, preferred):
+    """The .app inside an unzipped / mounted download: the one named like the running app, else the first one found
+    (top level, or one folder down). Skips macOS junk folders."""
+    root = Path(root)
+    direct = root / preferred
+    if direct.is_dir():
+        return direct
+    for depth_glob in ("*.app", "*/*.app"):
+        for p in sorted(root.glob(depth_glob)):
+            if p.is_dir() and not any(part.startswith((".", "__MACOSX")) for part in p.relative_to(root).parts):
+                return p
+    return None
+
+
+def _install_mac(download):
+    """macOS: unpack the download (.zip or .dmg), then swap the new .app in for the running one. The running bundle is
+    renamed to <App>.app.old (macOS allows that while the app runs) and the new one takes its place; if anything
+    fails the original is put back, so the user is never left without a working app."""
+    bundle = _mac_bundle()
+    if bundle is None:
+        raise RuntimeError("the app is not running from an .app bundle")
+    download = Path(download)
+    work = download.parent                       # <folder of the app>/.<App>-update/ : same disk, so the swap is a rename
+    stage = work / "staged"
+    mount = work / "mnt"
+    mounted = False
+    try:
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir(parents=True)
+        if download.name.lower().endswith(".zip"):
+            subprocess.run(["ditto", "-x", "-k", str(download), str(stage)], check=True, capture_output=True, timeout=600)
+            new_app = _find_app(stage, bundle.name)
+        else:
+            mount.mkdir(exist_ok=True)
+            subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", str(mount),
+                            str(download)], check=True, capture_output=True, timeout=600)
+            mounted = True
+            found = _find_app(mount, bundle.name)
+            new_app = None
+            if found is not None:
+                new_app = stage / bundle.name
+                subprocess.run(["ditto", str(found), str(new_app)], check=True, capture_output=True, timeout=600)
+        if new_app is None or not (new_app / "Contents" / "MacOS").is_dir():
+            raise RuntimeError("no Mac app was found inside the download")
+        subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(new_app)], capture_output=True)   # best effort
+
+        old = bundle.with_name(bundle.name + ".old")
+        update_trace(f"install(mac): bundle={bundle} new={new_app}")
+        shutil.rmtree(old, ignore_errors=True)
+        os.replace(bundle, old)
+        try:
+            os.replace(new_app, bundle)
+        except Exception as e:
+            update_trace(f"install(mac): FAILED to move the new app into place ({e!r}); restoring the original")
+            os.replace(old, bundle)
+            raise
+        update_trace("install(mac): new app is now in place")
+    finally:
+        if mounted:
+            subprocess.run(["hdiutil", "detach", "-force", str(mount)], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _relaunch_mac():
+    """macOS: a small detached shell waits for this process to exit, deletes the old copy and opens the new app."""
+    bundle = _mac_bundle()
+    old = bundle.with_name(bundle.name + ".old")
+    script = ('i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.3; i=$((i+1)); done; '
+              'rm -rf "$2"; open -n "$3"')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    subprocess.Popen(["/bin/sh", "-c", script, "sh", str(os.getpid()), str(old), str(bundle)], env=env,
+                     start_new_session=True, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    update_trace(f"relaunch(mac): helper started for {bundle}")
 
 
 def install_downloaded_update(new_path, exe=None):
     """Swap the downloaded file in place of the running exe. Windows allows renaming a running exe (but not
     overwriting or deleting it), so: current exe -> .old, downloaded file -> current exe name.
     Rolls back and raises if anything fails, so the user is never left without a working app."""
+    if sys.platform == "darwin":
+        return _install_mac(new_path)
     exe = Path(exe or sys.executable)
     bak = exe.with_name(exe.name + ".old")
     update_trace(f"install: exe={exe} new={new_path} exists(exe)={exe.exists()} exists(new)={Path(new_path).exists()}")
@@ -1526,6 +1648,8 @@ def install_downloaded_update(new_path, exe=None):
 
 def relaunch_app(exe=None):
     """Start the (new) exe as a separate process. Raises if it cannot be started."""
+    if sys.platform == "darwin":
+        return _relaunch_mac()
     exe = str(exe or sys.executable)
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the new exe must unpack itself, not reuse our temp folder
@@ -1538,6 +1662,14 @@ def cleanup_after_update():
     """Remove the backup / half-finished download left by an update. The previous version may still be shutting
     down (its exe is locked), so the backup deletion is retried in the background for about 30 seconds."""
     if not can_self_update():
+        return
+    bundle = _mac_bundle()
+    if bundle is not None:
+        def _work_mac():
+            time.sleep(8)                                    # the previous copy may still be closing
+            shutil.rmtree(bundle.with_name(bundle.name + ".old"), ignore_errors=True)
+            shutil.rmtree(bundle.with_name("." + bundle.stem + "-update"), ignore_errors=True)
+        threading.Thread(target=_work_mac, daemon=True).start()
         return
     update_trace(f"startup: running from {sys.executable}; .old exists={Path(sys.executable + '.old').exists()}, "
                  f".new exists={Path(sys.executable + '.new').exists()}")
@@ -5142,6 +5274,8 @@ if __name__ == "__main__":
         app.after(300, _poll_update)
 
     def _finish_update_failed(reason):
+        if sys.platform == "darwin" and _update.get("dest"):
+            shutil.rmtree(Path(_update["dest"]).parent, ignore_errors=True)      # the download folder next to the app
         _update["updating"] = False
         update_btn.configure(state="normal")
         info = _update["info"] or {}
@@ -5213,12 +5347,16 @@ if __name__ == "__main__":
         if _update.get("fallback") or not (can_self_update() and asset):
             if not _update.get("fallback"):       # say why, so this is never a mystery
                 if not can_self_update():
-                    log_message("Opening the release page: automatic updating only works in the packaged Windows app "
+                    log_message("Opening the release page: automatic updating only works in the packaged app "
                                 "(not when running from Python source).")
                 else:
                     names = ", ".join(info.get("asset_names") or []) or "none"
-                    log_message("Opening the release page: no Windows .exe file was found on that release "
-                                f"(files found: {names}). Attach the .exe itself, not a .zip.")
+                    if sys.platform == "darwin":
+                        log_message("Opening the release page: no Mac download (.zip of the app, or .dmg) was found on "
+                                    f"that release (files found: {names}).")
+                    else:
+                        log_message("Opening the release page: no Windows .exe file was found on that release "
+                                    f"(files found: {names}). Attach the .exe itself, not a .zip.")
             webbrowser.open(info.get("url") or UPDATE_PAGE_URL)   # macOS, running from source, or a failed update
             return
         if getattr(app, "is_processing", False):
@@ -5229,17 +5367,26 @@ if __name__ == "__main__":
                                f"Update from {APP_VERSION} to {latest_txt}?\n\nThe app will download the update, "
                                "close, and reopen on the new version.", allow_remember=False):
             return
-        dest = Path(sys.executable).with_name(Path(sys.executable).name + ".new")
+        if sys.platform == "darwin":
+            bundle = _mac_bundle()
+            dest = bundle.with_name("." + bundle.stem + "-update") / (Path(asset["name"]).name or "update.zip")
+        else:
+            dest = Path(sys.executable).with_name(Path(sys.executable).name + ".new")
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             with open(dest, "ab"):
                 pass                                    # fail early if the folder is not writable
+            if sys.platform == "darwin" and not os.access(bundle.parent, os.W_OK):
+                raise OSError("the folder holding the app is not writable")
         except OSError:
+            if sys.platform == "darwin":
+                shutil.rmtree(dest.parent, ignore_errors=True)
             log_message("This app's folder is read-only, so it cannot update itself. Opening the release page instead.")
             webbrowser.open(info.get("url") or UPDATE_PAGE_URL)
             return
         update_trace(f"click: updating to {latest_txt}; exe={sys.executable}; asset={asset.get('name')} ({asset.get('size')} bytes)")
         _update["updating"] = True
+        _update["dest"] = dest
         _update["progress"] = (0, 0)
         update_btn.configure(state="disabled", text="Downloading...  0%")
         log_message(f"Downloading {latest_txt}...")
