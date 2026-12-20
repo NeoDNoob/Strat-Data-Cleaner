@@ -6,6 +6,7 @@ writes a TRIMMED workbook: only the columns listed in OUTPUT_COLUMNS, with brand
 It replaces the Current/Daily Sales Cleaner and brings together the cleaning rules of the other cleaners:
 
     Allocation Warehouse removal ........ Database / Brand Performance / Cadence / Meta Ads cleaners
+    Store Credit removal ................ Existing DB cleaner (see REMOVE_STORE_CREDITS)
     Store masking + standard store names . Database (name map), Brand Performance (RAP -> RAPTOR), Cadence (typo fixes)
     Customer-name fuzzy matching ......... all cleaners
     Brand masking ........................ Jinko / Akaso / Plaud / ZZ rules, plus one spelling per brand
@@ -74,8 +75,9 @@ COLUMNS_TO_REMOVE = [
 # THE TRIMMED OUTPUT: the main sheet holds only these columns, in this order (a column the file lacks is skipped).
 # Date columns by mode -- Regular: MONTH_NAME, MONTH_NO, WEEK_NO, QUARTER_YEAR. MoM: DATE_RANGE, MONTH_NO.
 # WoW: WEEK_NO only. (The ones a mode does not use are never created, so they are skipped here.)
-# CUSTOMER_NAME, STORE_CODE, ADDRESS_1, DESCRIPTION_1, TENDER_TYPE and GENERAL_NOTES are still used while cleaning
-# (pairing, interest matching) and stay visible in the Removal Audit Log, but are left out of the cleaned sheet.
+# STORE_CODE, ADDRESS_1, DESCRIPTION_1 and TENDER_TYPE are still used while cleaning (pairing, interest matching) and
+# stay visible in the Removal Audit Log, but are left out of the cleaned sheet. CUSTOMER_NAME and GENERAL_NOTES are listed
+# below, so they ARE kept.
 OUTPUT_COLUMNS = [
     "CHANNEL", "STORE_NAME", "STORE_TYPE","CUSTOMER_NAME", "RCPT_DATE", "DATE_RANGE", "MONTH_NAME", "MONTH_NO", "WEEK_NO", "QUARTER_YEAR",
     "RECEIPT_NO", "TRANSACTION_TYPE", "BRAND", "MODEL", "LONG_DESCRIPTION", "UNIT_TYPE", "PRODUCT_TAG",
@@ -93,6 +95,9 @@ ROLLUP_SAME_BRAND_ONLY = True
 # The Brand Performance cleaner removes every store-day whose total is negative. Off here: a daily/current file
 # is usually a partial period, and that rule can hide real returns. Set True to apply it.
 REMOVE_NEGATIVE_STORE_DAYS = False
+# Store Credit lines (brand or description "Store Credit") are vouchers, not merchandise sales: they are removed up front
+# and listed in the "Removal Audit Log". Set False to keep them (they then get UNIT_TYPE "N/A", see UNIT_TYPE_BRAND_RULES).
+REMOVE_STORE_CREDITS = True
 
 # Model families, used only when the export has NO MODEL column. A Main Unit whose derived model starts with one of its
 # brand's families (longest first) is reported under that family, so colours, sizes and bundle names fold into one model
@@ -104,7 +109,7 @@ MODEL_FAMILIES = {
     "DJI": ["Osmo Action 5 Pro", "Osmo Pocket 4P", "Osmo Action 6", "Osmo Pocket 3", "Osmo Pocket 4", "Mavic 4 Pro", "Osmo 360 II", "Mini 5 Pro", "Avata 360", "Osmo 360", "Lito X1", "Air 3S", "Neo 2"],
     "EcoFlow": ["Wave 3"],
     "Fujifilm": ["X-T30 III 13-33mm"],
-    "Insta360": ["Antigravity A1", "Antigravity A1", "Link 2","Link 2C Pro", "Link 2 Pro", "Luna Ultra", "Ace Pro 2", "GO Ultra", "X4 Air", "Go 3S", "X3", "X5", "X6"],
+    "Insta360": ["Antigravity A1", "Link 2","Link 2C Pro", "Link 2 Pro", "Luna Ultra", "Ace Pro 2", "GO Ultra", "X4 Air", "Go 3S", "X3", "X5", "X6"],
     "Instax": ["Mini Link 3 Special", "Mini Evo", "Mini 13"],
     "JBL": ["Clip 5 Bluetooth Speaker"],
     "Kodak": ["Charmera"],
@@ -140,7 +145,7 @@ UNIT_MAIN, UNIT_ACCESSORY, UNIT_NA = "Main Unit", "Accessory", "N/A"
 UNIT_TYPE_BRAND_RULES = {
     # Raptor is handled in classify_unit_type: all merchandise is a Main Unit except "Case Accessory ..." lines
     "VESSEL": UNIT_MAIN,          # tool boxes / hard cases are products in their own right
-    "STORE CREDIT": UNIT_NA,
+    "STORE CREDIT": UNIT_NA,      # only reached when REMOVE_STORE_CREDITS is False
 }
 
 # Exceptions by LONG_DESCRIPTION (matched ignoring case and extra spaces). These beat every other rule.
@@ -219,7 +224,7 @@ STORE_NAME_MAP = {
     "OURA SM MOA": "OURA SM MOA",
     "OURA SM NORTH EDSA": "OURA SM NORTH EDSA",
     "OURA SM NUVALI": "OURA SM NUVALI",
-    "RAPTOR DASMA": "RAPTOR DASMA",
+    "RAPTOR DASMA": "RAPTOR SM DASMA",
     "RAPTOR FESTIVAL MALL": "RAPTOR FESTIVAL MALL",
     "RAPTOR UP TOWN MALL": "RAPTOR UPTOWN MALL",
     "RAP FESTIVAL MALL": "RAPTOR FESTIVAL MALL",
@@ -1361,7 +1366,7 @@ def create_ringconn_tag(desc: str) -> str:
     if any(k in desc for k in ["CHARGER", "PROTECTOR", "SIZING KIT", "SIZING", "ACCESSORY", "ACCESSORIES"]):
         return "RINGCONN ACCESSORIES"
     elif any(k in desc for k in ["GEN 2 AIR", "GEN2AIR"]):
-        return "RINGCONN RING 2 AIR"
+        return "RINGCONN GEN 2 AIR"
     elif any(k in desc for k in ["GEN 2", "GEN2"]):
         return "RINGCONN GEN 2"
     elif any(k in desc for k in ["GEN 3", "GEN3"]):
@@ -1431,7 +1436,7 @@ def _named_product_line(brand_up: str, desc_up: str) -> Optional[str]:
     if brand_up == "RINGCONN":
         if tag == "RINGCONN ACCESSORIES":
             return "RINGCONN ACCESSORIES"
-        return "RINGCONN RING" if tag in ("RINGCONN RING 1", "RINGCONN RING 2", "RINGCONN RING 3") else None
+        return "RINGCONN RING" if tag in ("RINGCONN GEN 2", "RINGCONN GEN 2 AIR", "RINGCONN GEN 3") else None
     return None
 
 
@@ -1507,6 +1512,33 @@ def remove_negative_daily_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFr
 # =========================================================
 # EXCLUDED STORES, RUN SUMMARY
 # =========================================================
+
+# Store Credit lines are not sales (a voucher being issued or redeemed, not merchandise), so they are removed up front
+# and listed in the "Removal Audit Log". A line is Store Credit when its BRAND is "Store Credit", or its
+# LONG_DESCRIPTION / DESCRIPTION_1 starts with "Store Credit" (ignoring case, extra spaces, "-" / "_" and a plural "s").
+# This must run BEFORE brand masking: a "ZZ" brand store-credit line would otherwise be renamed to "Store".
+RE_STORE_CREDIT = r"STORE[\s_\-]*CREDITS?"
+
+
+def remove_store_credits(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
+    """Removes Store Credit lines (see RE_STORE_CREDIT) and logs them in the audit sheet, before interest, pairing and roll-up."""
+    def squash(col: str) -> pd.Series:
+        if col not in df.columns:
+            return pd.Series("", index=df.index)
+        return df[col].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.upper()
+
+    mask = squash("BRAND").str.fullmatch(RE_STORE_CREDIT)
+    for col in ("LONG_DESCRIPTION", "DESCRIPTION_1"):
+        mask |= squash(col).str.match(rf"^{RE_STORE_CREDIT}\b")
+    if not mask.any():
+        return df
+    removed_rows = df[mask].copy()
+    if "RCPT_DATE" in removed_rows.columns:     # same parsed date the main sheet shows, even when called before date parsing
+        removed_rows["RCPT_DATE"] = pd.to_datetime([parse_date_value(v) for v in removed_rows["RCPT_DATE"]], errors="coerce")
+    removed_rows["REMOVAL_REASON"] = "Store Credit"
+    audit_log.append(removed_rows)
+    return df[~mask].reset_index(drop=True)
+
 
 def remove_excluded_stores(df: pd.DataFrame, audit_log: list) -> pd.DataFrame:
     """Removes every row whose STORE_NAME is an excluded store (see EXCLUDED_STORES) and logs those rows."""
@@ -1756,6 +1788,10 @@ def process_brand_model(input_file_path: str, progress=None, options=None) -> tu
     say("Removing Allocation Warehouse store…")
     df = remove_excluded_stores(df, audit_log)
 
+    if REMOVE_STORE_CREDITS:
+        say("Removing Store Credit lines…")
+        df = remove_store_credits(df, audit_log)
+
     say("Masking store names…")
     unmapped_stores = standardize_store_names(df, mask_log)
     df.insert(1, "CHANNEL", df["STORE_NAME"].map(channel_of))
@@ -1853,8 +1889,8 @@ def process_brand_model(input_file_path: str, progress=None, options=None) -> tu
     say("Writing Excel file…")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     yesterday_date = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    range_label = date_range_label(trimmed["RCPT_DATE"]) if "RCPT_DATE" in trimmed.columns else None
-    base_filename = f"cleaned_brand_model_{range_label or yesterday_date}" + (f"_{selection['suffix']}" if selection else "")
+    file_range = date_range_label(trimmed["RCPT_DATE"]) if "RCPT_DATE" in trimmed.columns else None
+    base_filename = f"cleaned_brand_model_{file_range or yesterday_date}" + (f"_{selection['suffix']}" if selection else "")
     output_file = OUTPUT_DIR / f"{base_filename}.xlsx"
     counter = 1
     while output_file.exists():
