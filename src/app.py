@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.19.36"
+APP_VERSION = "v3.20.36"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1328,6 +1328,261 @@ class SmoothProgressBar(tk.Canvas):
             return
         self._pb_shown = key
         self._pb_photo.paste(self._compose(w, h, a, b))
+
+
+class UpdateChip(tk.Canvas):
+    """
+    The footer's update button. One pill that changes with what the update is doing:
+      idle         "Check for updates" (hover lifts it)
+      checking     spinner + a gradient segment sweeping through the pill
+      current      brief green "Up to date" confirmation, then back to idle
+      available    filled with the accent gradient and a soft sheen that passes every few seconds
+      downloading  the gradient fills left to right as the file arrives; the fill glides to each new value (no
+                   chunky jumps), the percentage counts up with it, and a sheen runs through the fill
+      installing   full bar, faster sheen
+      failed       brief red message, then back to the resting state
+    Drawn as ONE small anti-aliased image per frame (like SmoothProgressBar) on the shared animation clock, so it
+    costs nothing while idle and never blocks the UI thread.
+    """
+    _SS = 4
+    _BUSY = ("checking", "downloading", "installing")
+    _LOOPING = ("checking", "downloading", "installing", "available")
+
+    def __init__(self, master, command, bg=NAVY_BLUE, width_u=190, height_u=20):
+        s = widget_scale(master)
+        w = max(60, int(round(width_u * s)))
+        h = max(12, int(round(height_u * s)))
+        super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._cmd = command
+        self._bg = bg
+        self._size = (w, h)
+        self._mode = "idle"
+        self._text = "↻  Check for updates"
+        self._rest = ("idle", self._text)
+        self._flash_job = None
+        self._hover = 0.0
+        self._value = 0.0            # fill on screen (0..1)
+        self._target = 0.0           # fill it is gliding toward
+        self._indet = False          # download size unknown: sweep instead of a fill
+        self._detail = ""
+        self._t0 = time.perf_counter()
+        self._last = self._t0
+        self._shown = None
+        self._base_cache = {}
+        self._key = ("update-chip", id(self))
+        self._hkey = ("update-chip-hover", id(self))
+        self._photo = ImageTk.PhotoImage(Image.new("RGB", (w, h), _hex_to_rgb(bg)))
+        self._img = self.create_image(0, 0, image=self._photo, anchor="nw")
+        self._txt = self.create_text(w / 2, h / 2, text=self._text, fill=MUTED_TEXT,
+                                     font=("Segoe UI", -max(9, int(round(12 * s))), "bold"))
+        self._outer = _rounded_mask(w, h, h // 2, 0)
+        self._inner = _rounded_mask(w, h, h // 2, 1)
+        self._grad = _gradient_strip([ACCENT_ORANGE, ACCENT_GRADIENT_END]).resize((w, h))
+        self._grad_hi = _gradient_strip([HOVER_ORANGE, "#8B5CF6"]).resize((w, h))
+        bw = max(int(w * 0.30), h * 2)                       # the sheen: a soft band, brightest in the middle
+        row = Image.new("L", (bw, 1))
+        row.putdata([int(255 * 0.40 * (1.0 - abs(2.0 * i / (bw - 1) - 1.0)) ** 1.5) for i in range(bw)])
+        self._band = row.resize((bw, h))
+        self._band_w = bw
+        self.bind("<Enter>", lambda e: self._set_hover(1.0))
+        self.bind("<Leave>", lambda e: self._set_hover(0.0))
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self._draw()
+
+    # ---- public API ----
+    def set_rest(self, mode, text):
+        """The state the chip returns to after a flash."""
+        self._cancel_flash()
+        self._rest = (mode, text)
+        self._apply(mode, text)
+
+    def flash(self, mode, text, ms=2600):
+        """A short message (up to date / failed) that then gives way to the resting state."""
+        self._cancel_flash()
+        self._apply(mode, text)
+        self._flash_job = self.after(ms, self._end_flash)
+
+    def set_state(self, mode, text=""):
+        self._cancel_flash()
+        self._apply(mode, text)
+
+    def set_progress(self, frac, detail=""):
+        """frac 0..1, or None when the total size is unknown."""
+        self._detail = detail
+        if frac is None:
+            self._indet = True
+        else:
+            self._indet = False
+            self._target = max(0.0, min(1.0, float(frac)))
+
+    @property
+    def busy(self):
+        return self._mode in self._BUSY
+
+    # ---- internals ----
+    def _cancel_flash(self):
+        if self._flash_job is not None:
+            try:
+                self.after_cancel(self._flash_job)
+            except Exception:
+                pass
+            self._flash_job = None
+
+    def _end_flash(self):
+        self._flash_job = None
+        self._apply(*self._rest)
+
+    def _apply(self, mode, text):
+        self._mode, self._text = mode, text
+        if mode in ("available",):
+            self._value = self._target = 1.0
+        elif mode in ("idle", "current", "failed", "checking"):
+            self._value = self._target = 0.0
+        elif mode == "downloading":
+            self._target = 0.0                                   # drains from "available", then fills with the download
+            self._indet = False
+            self._detail = ""
+        elif mode == "installing":
+            self._target = 1.0
+        self._t0 = time.perf_counter()
+        self._last = self._t0
+        try:
+            self.configure(cursor="arrow" if mode in self._BUSY else "hand2")
+        except Exception:
+            pass
+        self._shown = None
+        if mode in self._LOOPING:
+            if self._key not in _anim["items"]:
+                animate_frames(self._key, self._loop)
+        else:
+            animate_cancel(self._key)
+        self._draw()
+
+    def _on_release(self, e):
+        if self._mode in self._BUSY:
+            return
+        if 0 <= e.x <= self._size[0] and 0 <= e.y <= self._size[1]:
+            self._cmd()
+
+    def _set_hover(self, to):
+        if self._mode in self._BUSY:
+            return
+        h0 = self._hover
+
+        def step(t):
+            self._hover = h0 + (to - h0) * t
+            self._draw()
+        animate(self._hkey, 140, step)
+
+    def _loop(self, _elapsed):
+        if not self.winfo_viewable():
+            return
+        now = time.perf_counter()
+        dt = min(0.1, now - self._last)
+        self._last = now
+        if self._value != self._target:                          # glide: eases into every new value
+            self._value += (self._target - self._value) * (1.0 - math.exp(-dt * 7.0))
+            if abs(self._target - self._value) < 4e-4:
+                self._value = self._target
+        self._draw(now)
+
+    def _span(self, w, h, now):
+        m = self._mode
+        if m == "checking" or (m == "downloading" and self._indet):
+            ph = ((now - self._t0) / 0.95) % 1.0
+            ph += (ph * ph * (3.0 - 2.0 * ph) - ph) * 0.35
+            seg = max(w * 0.38, h * 2.0)
+            head = ph * (w + seg)
+            return head - seg, head
+        if m in ("available", "downloading", "installing"):
+            b = self._value * (w + h)                            # at 1.0 the round tip is just past the end
+            return b - (w + 2 * h), b
+        return 0.0, 0.0
+
+    def _sheen_x(self, now):
+        t = now - self._t0
+        m = self._mode
+        if m == "downloading":
+            ph = (t / 1.15) % 1.0
+        elif m == "installing":
+            ph = (t / 0.6) % 1.0
+        elif m == "available":
+            ph = (t % 3.6) / 1.1
+            if ph >= 1.0:
+                return None
+        else:
+            return None
+        ph = ph * ph * (3.0 - 2.0 * ph)
+        return int(ph * (self._size[0] + self._band_w) - self._band_w)
+
+    def _palette(self):
+        m, k = self._mode, self._hover
+        if m == "idle":
+            return _mix(BORDER_COLOR, "#3A5AA0", k), _mix(SURFACE_BG, "#223155", k)
+        if m == "current":
+            return "#1F7A5C", _mix(SURFACE_BG, SUCCESS_COLOR, 0.16)
+        if m == "failed":
+            return "#8F3A3A", _mix(SURFACE_BG, ERROR_COLOR, 0.16)
+        return HEADER_BORDER, SURFACE_BG
+
+    def _label(self):
+        m = self._mode
+        if m == "checking":
+            return f"{SPINNER_FRAMES[int((time.perf_counter() - self._t0) * 10) % len(SPINNER_FRAMES)]}  Checking…"
+        if m == "downloading":
+            if self._indet:
+                return "⬇  Downloading…" + (f"  ·  {self._detail}" if self._detail else "")
+            pct = min(100, int(self._value * 100 + 0.5))
+            return f"⬇  {pct}%" + (f"  ·  {self._detail}" if self._detail else "")
+        if m == "installing":
+            return "Installing…"
+        return self._text
+
+    def _text_color(self):
+        m = self._mode
+        if m == "idle":
+            return _mix(MUTED_TEXT, WHITE, self._hover)
+        if m == "current":
+            return "#8FE3C0"
+        if m == "failed":
+            return "#FCA5A5"
+        return WHITE
+
+    def _draw(self, now=None):
+        if self._photo is None:
+            return
+        if now is None:
+            now = time.perf_counter()
+        w, h = self._size
+        a, b = self._span(w, h, now)
+        sx = self._sheen_x(now)
+        border, inner = self._palette()
+        label = self._label()
+        hi = round(self._hover, 2) if self._mode == "available" else 0.0
+        key = (self._mode, round(a, 1), round(b, 1), sx, border, inner, hi, label)
+        if key == self._shown:
+            return
+        self._shown = key
+        bk = (border, inner)
+        base = self._base_cache.get(bk)
+        if base is None:
+            if len(self._base_cache) > 40:
+                self._base_cache.clear()
+            base = Image.new("RGB", (w, h), _hex_to_rgb(self._bg))
+            base.paste(_hex_to_rgb(border), (0, 0), self._outer)
+            base.paste(_hex_to_rgb(inner), (0, 0), self._inner)
+            self._base_cache[bk] = base
+        frame = base.copy()
+        if b > 0.5 and a < w:
+            fm = ImageChops.darker(_pill_mask(w, h, a, b, self._SS), self._inner)
+            grad = Image.blend(self._grad, self._grad_hi, hi) if hi else self._grad
+            frame.paste(grad, (0, 0), fm)
+            if sx is not None:
+                layer = Image.new("L", (w, h), 0)
+                layer.paste(self._band, (sx, 0))
+                frame.paste((255, 255, 255), (0, 0), ImageChops.multiply(layer, fm))
+        self._photo.paste(frame)
+        self.itemconfigure(self._txt, text=label, fill=self._text_color())
 
 
 # ======================================================================
@@ -5224,9 +5479,11 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     _update = {"q": _queue.Queue(), "dl_q": _queue.Queue(), "info": None, "manual": False,
                "busy": False, "updating": False, "progress": (0, 0)}
-    update_btn = ctk.CTkButton(footer_left, text="", height=18, corner_radius=9, border_width=0,
-                               font=("Segoe UI", 10, "bold"), fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE,
-                               text_color=WHITE, command=lambda: on_update_click())
+    update_btn = UpdateChip(footer_left, command=lambda: on_update_btn(), bg=NAVY_BLUE)
+    update_btn.pack(side="left", padx=(px(12), 0))     # always visible: click it to check for updates
+
+    def _latest_txt(info):
+        return "v" + ".".join(str(n) for n in info["version"])
 
     def _poll_update(tries=0):
         try:
@@ -5236,6 +5493,7 @@ if __name__ == "__main__":
                 app.after(300, lambda: _poll_update(tries + 1))
             else:
                 _update["busy"] = False
+                update_btn.flash("failed", "Check timed out")
             return
         _update["busy"] = False
         manual = _update["manual"]
@@ -5243,25 +5501,27 @@ if __name__ == "__main__":
             if manual:
                 why = result.get("reason") or "offline, or GitHub did not answer"
                 log_message(f"Could not check for updates ({why}). Try again later.")
+                update_btn.flash("failed", "Couldn't check")
             return
         info = result["info"]
         if result.get("fresh"):
             cfg = load_config()
             cfg["update_check"] = dict(info, t=time.time())
             save_config(cfg)
-        latest_txt = "v" + ".".join(str(n) for n in info["version"])
+        latest_txt = _latest_txt(info)
         if result["status"] == "newer":
             _update["info"] = info
-            update_btn.configure(text=f"⬆  Update to {latest_txt}" if (can_self_update() and info.get("asset"))
-                                 else f"⬆  Update available: {latest_txt}")
-            if not update_btn.winfo_manager():
-                update_btn.pack(side="left", padx=(12, 0))
+            update_btn.set_rest("available", f"⬆  Update to {latest_txt}" if (can_self_update() and info.get("asset"))
+                                else f"⬆  Update available: {latest_txt}")
             log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to update.")
             first_line = next((ln.strip() for ln in (info.get("notes") or "").splitlines() if ln.strip()), "")
             if first_line:
                 log_message(f"{first_line[:140]}")
         elif manual:
+            update_btn.flash("current", "✓  You're up to date")
             log_message(f"Success: you are on the latest version ({APP_VERSION}).")
+        elif update_btn.busy:                      # a silent startup check never leaves the chip stuck
+            update_btn.set_state(*update_btn._rest)
 
     def start_update_check(event=None, manual=False):
         if _update["busy"] or _update["updating"]:
@@ -5269,18 +5529,28 @@ if __name__ == "__main__":
         _update["busy"] = True
         _update["manual"] = manual
         if manual:
+            update_btn.set_state("checking")
             log_message("Checking for updates...")
         threading.Thread(target=lambda: _update["q"].put(check_for_update(force=manual)), daemon=True).start()
         app.after(300, _poll_update)
+
+    def on_update_btn():
+        """The footer button: install when a newer version is known, otherwise check for one."""
+        if _update["updating"] or _update["busy"]:
+            return
+        if _update["info"]:
+            on_update_click()
+        else:
+            start_update_check(manual=True)
 
     def _finish_update_failed(reason):
         if sys.platform == "darwin" and _update.get("dest"):
             shutil.rmtree(Path(_update["dest"]).parent, ignore_errors=True)      # the download folder next to the app
         _update["updating"] = False
-        update_btn.configure(state="normal")
         info = _update["info"] or {}
         latest_txt = "v" + ".".join(str(n) for n in info.get("version", (0, 0, 0)))
-        update_btn.configure(text=f"⬆  Update to {latest_txt}")
+        update_btn.set_rest("available", f"⬆  Update to {latest_txt}")
+        update_btn.flash("failed", "Update failed")
         log_message(f"Update failed: {reason}. Your current version was not changed. "
                     "You can download it from the release page instead.")
         _update["fallback"] = True    # next click opens the release page
@@ -5303,16 +5573,29 @@ if __name__ == "__main__":
             kind, payload = _update["dl_q"].get_nowait()
         except _queue.Empty:
             done, total = _update["progress"]
+            now = time.perf_counter()
+            sp = _update.setdefault("speed", {"t": now, "done": done, "rate": 0.0})
+            if now - sp["t"] >= 0.5:                                    # MB/s, smoothed over the last few samples
+                inst = max(0.0, (done - sp["done"]) / (now - sp["t"]))
+                sp["rate"] = inst if sp["rate"] == 0.0 else sp["rate"] * 0.6 + inst * 0.4
+                sp["t"], sp["done"] = now, done
+            mb = 1024.0 * 1024.0
             if total:
-                update_btn.configure(text=f"Downloading...  {min(100, done * 100 // total)}%")
-            app.after(200, _poll_download)
+                detail = f"{done / mb:.1f}/{total / mb:.1f} MB"
+                update_btn.set_progress(done / total, detail)
+            else:
+                update_btn.set_progress(None, f"{done / mb:.1f} MB")
+            app.after(80, _poll_download)
             return
         if kind == "error":
             update_trace(f"download: FAILED ({payload})")
             _finish_update_failed(payload)
             return
         update_trace(f"download: ok -> {payload}")
-        update_btn.configure(text="Installing...")
+        update_btn.set_state("installing")          # the bar glides on to 100 % before the swap freezes the UI for a moment
+        app.after(520, lambda: _install_now(payload))
+
+    def _install_now(payload):
         try:
             install_downloaded_update(payload)
         except Exception as e:
@@ -5330,7 +5613,7 @@ if __name__ == "__main__":
         except Exception as e:
             update_trace(f"relaunch: FAILED ({e!r})")
             _update["updating"] = False
-            update_btn.configure(text="Restart the app", state="disabled")
+            update_btn.set_rest("failed", "Restart the app")
             log_message(f"The update is installed, but the app could not restart itself ({e}). "
                         "Please close this window and open the app again.")
             return
@@ -5362,7 +5645,7 @@ if __name__ == "__main__":
         if getattr(app, "is_processing", False):
             log_message("Finish or cancel the current job before updating.")
             return
-        latest_txt = "v" + ".".join(str(n) for n in info["version"])
+        latest_txt = _latest_txt(info)
         if not custom_askyesno("Update available",
                                f"Update from {APP_VERSION} to {latest_txt}?\n\nThe app will download the update, "
                                "close, and reopen on the new version.", allow_remember=False):
@@ -5388,13 +5671,11 @@ if __name__ == "__main__":
         _update["updating"] = True
         _update["dest"] = dest
         _update["progress"] = (0, 0)
-        update_btn.configure(state="disabled", text="Downloading...  0%")
+        _update["speed"] = {"t": time.perf_counter(), "done": 0, "rate": 0.0}
+        update_btn.set_state("downloading")
         log_message(f"Downloading {latest_txt}...")
         threading.Thread(target=_download_worker, args=(asset, dest), daemon=True).start()
-        app.after(200, _poll_download)
-
-    app.bind("<Control-u>", lambda e: start_update_check(manual=True))
-    app.bind("<Control-U>", lambda e: start_update_check(manual=True))
+        app.after(80, _poll_download)
 
 
     # ======================================================================
@@ -5503,6 +5784,14 @@ if __name__ == "__main__":
             log_col.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 0))
         place_footer(_layout["stacked_footer"], force=True)
 
+    def _footer_overflows(inner_u):
+        """True when label + update button + shortcut hint + credit do not fit in one row."""
+        try:
+            need = footer_left.winfo_reqwidth() + footer_hint.winfo_reqwidth() + footer_credit.winfo_reqwidth()
+            return need + px(28) > inner_u * widget_scale(app)
+        except Exception:
+            return False
+
     def place_footer(stacked, force=False):
         """Footer in one row when there is room, otherwise the shortcut hint drops to a second row."""
         if stacked is None:
@@ -5553,7 +5842,7 @@ if __name__ == "__main__":
                 b.grid(row=r, column=c, sticky="ew", padx=(px(left), px(right)), pady=(0, px(bottom)))
 
         # 3) Footer
-        place_footer(inner_u < FOOTER_STACK_INNER)
+        place_footer(inner_u < FOOTER_STACK_INNER or _footer_overflows(inner_u))
 
         # 4) Wrap text to the room that is actually available (never shrink the text itself)
         _set_wrap(file_label, "file", col_w - 234 - 24)
