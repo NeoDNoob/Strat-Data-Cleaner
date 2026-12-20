@@ -137,6 +137,72 @@ STORE_NAME_OVERRIDES = {
     "ECOFLOW SM BAGUIO": "ECOFLOW SM CITY BAGUIO",
 }
 
+# SALES_DIVISION from the standardized STORE_NAME. A store that is not listed here is left blank.
+SALES_DIVISION_STORES = {
+    "SALES DIVISION 1": (
+        "ALTITUDE MEGAMALL",
+        "ALTITUDE RPM",
+        "ALTITUDE PARK TRIANGLE",
+        "ECOFLOW SM MEGAMALL",
+        "ALTITUDE ALABANG TOWN CENTER",
+        "ZENITH SHANGRI-LA",
+        "OURA SM AURA",
+        "ALTITUDE GATEWAY MALL",
+        "ALTITUDE GLORIETTA",
+        "ALTITUDE GREENBELT 5",
+        "OURA GLORIETTA",
+        "RAPTOR GATEWAY",
+        "RAPTOR GLORIETTA",
+        "ZENITH GLORIETTA",
+        "ZENITH EASTWOOD",
+        "ALTITUDE PIONEER",
+        "ZENITH PIONEER",
+        "ALTITUDE FESTIVAL MALL",
+        "RAPTOR FESTIVAL MALL",
+        "ALTITUDE SM NUVALI",
+        "ECOFLOW SM NUVALI",
+        "OURA SM NUVALI",
+        "OURA ROCKWELL",
+        "OURARW",
+    ),
+    "SALES DIVISION 2": (
+        "INSTA360 ROBINSON MANILA",
+        "RAPTOR UPTOWN MALL",
+        "UG UPTOWN MALL",
+        "UG BGC",
+        "INSTA360 SM NORTH EDSA",
+        "INSTA360 SM MEGAMALL",
+        "UG GREENHILLS",
+        "UG VERTIS NORTH",
+        "INSTA360 FESTIVAL MALL",
+        "INSTA360 SM MALL OF ASIA",
+        "UG ALABANG",
+        "UG MALL OF ASIA",
+    ),
+    "SALES DIVISION 3": (
+        "ECOFLOW SM CITY CALAMBA",
+        "ECOFLOW SM DASMA",
+        "ECOFLOW SM GRAND CENTRAL",
+        "ECOFLOW SM MALL OF ASIA",
+        "ECOFLOW SM NORTH EDSA",
+        "OURA SM MOA",
+        "RAPTOR SM DASMA",
+        "ALTITUDE CLARK",
+        "ECOFLOW SM CITY CLARK",
+        "ECOFLOW SM CITY TAYTAY",
+        "ECOFLOW SM PAMPANGA",
+        "RAPTOR GRAND CENTRAL",
+        "RINGCONN SM CITY BAGUIO",
+        "ECOFLOW SM CITY BAGUIO",
+        "ALTITUDE TRINOMA",
+        "ECOFLOW SM CITY FAIRVIEW",
+        "ECOFLOW SM MARILAO",
+        "OURA SMNE",
+        "RAPTOR SM NORTH EDSA",
+    ),
+}
+SALES_DIVISION_BY_STORE = {store: division for division, stores in SALES_DIVISION_STORES.items() for store in stores}
+
 DIRECT_STORES = ["ECOFLOW", "OURA", "RAPTOR","RAP", "INSTA360"]
 
 EF_TAG_DEFAULT = "EF Others"
@@ -531,7 +597,7 @@ def create_ringconn_tag(desc: str) -> str:
         return RINGCONN_TAG_DEFAULT
     elif any(k in desc for k in ["GEN 2", "GEN2"]):
         return "RINGCONN GEN 2"
-    elif any(k in desc for k in ["GEN 3", "GEN3"]):
+    elif any(k in desc for k in ["GEN 3", "GEN3", "THE ONE"]):
         return "RINGCONN GEN 3"
     return RINGCONN_TAG_DEFAULT
 
@@ -1283,6 +1349,9 @@ def process_cadence(input_file_path, progress=None):
     standard_names = set(STANDARD_STORE_NAMES)
     unmapped_stores = sorted(s for s in df["STORE_NAME"].unique() if s and s not in standard_names)
     df["BRAND"] = clean_text(df["BRAND"])
+    if "SALES_DIVISION" not in df.columns:
+        df.insert(df.columns.get_loc("STORE_NAME") + 1, "SALES_DIVISION", None)
+    df["SALES_DIVISION"] = df["STORE_NAME"].str.upper().map(SALES_DIVISION_BY_STORE)
 
     df["CHANNEL"] = df["STORE_NAME"].apply(create_channel)
     df["CATEGORY"] = [create_category(s, b) for s, b in zip(df["STORE_NAME"], df["BRAND"])]

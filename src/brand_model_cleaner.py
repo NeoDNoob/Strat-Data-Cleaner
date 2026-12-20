@@ -79,7 +79,7 @@ COLUMNS_TO_REMOVE = [
 # stay visible in the Removal Audit Log, but are left out of the cleaned sheet. CUSTOMER_NAME and GENERAL_NOTES are listed
 # below, so they ARE kept.
 OUTPUT_COLUMNS = [
-    "CHANNEL", "STORE_NAME", "STORE_TYPE","CUSTOMER_NAME", "RCPT_DATE", "DATE_RANGE", "MONTH_NAME", "MONTH_NO", "WEEK_NO", "QUARTER_YEAR",
+    "CHANNEL", "STORE_NAME", "STORE_TYPE", "SALES_DIVISION", "CUSTOMER_NAME", "RCPT_DATE", "DATE_RANGE", "MONTH_NAME", "MONTH_NO", "WEEK_NO", "QUARTER_YEAR",
     "RECEIPT_NO", "TRANSACTION_TYPE", "BRAND", "MODEL", "LONG_DESCRIPTION", "UNIT_TYPE", "PRODUCT_TAG",
     "SOLD_QTY", "TAG", "ASSOCIATE", "EXT_PRICE_W_TAX","GENERAL_NOTES",
 ]
@@ -286,6 +286,74 @@ STORE_TYPE_RULES = (
     ("MULTIBRAND", ("ALTITUDE", "UG", "URBAN GADGETS", "ZENITH")),
     ("MONOBRAND", ("ECOFLOW", "RAPTOR", "RAP", "OURA", "RINGCONN", "INSTA360")),
 )
+
+# SALES_DIVISION from the standardized STORE_NAME. A store that is not listed here is left blank.
+SALES_DIVISION_STORES = {
+    "SALES DIVISION 1": (
+        "ALTITUDE MEGAMALL",
+        "ALTITUDE RPM",
+        "ALTITUDE PARK TRIANGLE",
+        "ECOFLOW SM MEGAMALL",
+        "ALTITUDE ALABANG TOWN CENTER",
+        "ZENITH SHANGRI-LA",
+        "OURA SM AURA",
+        "ALTITUDE GATEWAY MALL",
+        "ALTITUDE GLORIETTA",
+        "ALTITUDE GREENBELT 5",
+        "OURA GLORIETTA",
+        "RAPTOR GATEWAY",
+        "RAPTOR GLORIETTA",
+        "ZENITH GLORIETTA",
+        "ZENITH EASTWOOD",
+        "ALTITUDE PIONEER",
+        "ZENITH PIONEER",
+        "ALTITUDE FESTIVAL MALL",
+        "RAPTOR FESTIVAL MALL",
+        "ALTITUDE SM NUVALI",
+        "ECOFLOW SM NUVALI",
+        "OURA SM NUVALI",
+        "OURA ROCKWELL",
+    ),
+    "SALES DIVISION 2": (
+        "INSTA360 ROBINSON MANILA",
+        "RAPTOR UPTOWN MALL",
+        "URBAN GADGETS UPTOWN MALL",
+        "URBAN GADGETS BGC",
+        "INSTA360 SM NORTH EDSA",
+        "INSTA360 SM MEGAMALL",
+        "URBAN GADGETS GREENHILLS",
+        "URBAN GADGETS VERTIS NORTH",
+        "INSTA360 FESTIVAL MALL",
+        "INSTA360 SM MALL OF ASIA",
+        "URBAN GADGETS ALABANG",
+        "URBAN GADGETS MALL OF ASIA",
+        "UG MALL OF ASIA",
+        "UG VERTIS NORTH",
+    ),
+    "SALES DIVISION 3": (
+        "ECOFLOW SM CITY CALAMBA",
+        "ECOFLOW SM DASMA",
+        "ECOFLOW SM GRAND CENTRAL",
+        "ECOFLOW SM MALL OF ASIA",
+        "ECOFLOW SM NORTH EDSA",
+        "OURA SM MOA",
+        "RAPTOR SM DASMA",
+        "ALTITUDE CLARK",
+        "ECOFLOW SM CITY CLARK",
+        "ECOFLOW SM CITY TAYTAY",
+        "ECOFLOW SM PAMPANGA",
+        "RAPTOR GRAND CENTRAL",
+        "RINGCONN SM CITY BAGUIO",
+        "ECOFLOW SM CITY BAGUIO",
+        "ALTITUDE TRINOMA",
+        "ECOFLOW SM CITY FAIRVIEW",
+        "ECOFLOW SM MARILAO",
+        "OURA SM NORTH EDSA",
+        "RAPTOR SM NORTH EDSA",
+        "OURA SMNE",
+    ),
+}
+SALES_DIVISION_BY_STORE = {store: division for division, stores in SALES_DIVISION_STORES.items() for store in stores}
 
 MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 MONTH_FULL = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
@@ -1796,6 +1864,7 @@ def process_brand_model(input_file_path: str, progress=None, options=None) -> tu
     unmapped_stores = standardize_store_names(df, mask_log)
     df.insert(1, "CHANNEL", df["STORE_NAME"].map(channel_of))
     df.insert(2, "STORE_TYPE", df["STORE_NAME"].map(store_type_of))
+    df.insert(3, "SALES_DIVISION", df["STORE_NAME"].map(SALES_DIVISION_BY_STORE))
 
     say("Standardizing customers…")
     df = fuzzy_normalize_customers(df, "CUSTOMER_NAME")
