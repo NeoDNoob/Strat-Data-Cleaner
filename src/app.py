@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.20.36"
+APP_VERSION = "v3.20.37"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -3096,7 +3096,7 @@ def _open_history_file(path):
 
 
 def _render_history():
-    """Render newest-first, single-line entries; long entries are clipped, never wrapped."""
+    """Render newest-first, single-line entries in full; long ones are reached by scrolling sideways."""
     t = hist_text
     t.configure(state="normal")
     t.delete("1.0", "end")
@@ -3110,8 +3110,7 @@ def _render_history():
     else:
         scale = widget_scale(t)
         font = tkfont.Font(root=app, family="Segoe UI", size=-int(round(11 * scale)))
-        # The scrollbar occupies its own column, so only the text widget's inner width is relevant.
-        available = max(t.winfo_width() - px(26, t), px(40, t))
+        widest = 0
         for i, e in enumerate(app.history):
             icon, status_tag = _HIST_ICONS[e["status"]]
             clickable = e["status"] in ("ok", "warn") and bool(e.get("output"))
@@ -3132,7 +3131,7 @@ def _render_history():
                 details = "  ·  ".join((e["time"], "failed", e["cleaner"]))
             else:
                 details = "  ·  ".join((e["time"], "cancelled", e["cleaner"]))
-            details = _ellipsize(details, font, available - font.measure(icon + "  "))
+            widest = max(widest, font.measure(icon + "  " + details))
             row_start = t.index("end-1c")
             t.insert("end", icon + "  ", status_tag)
             t.insert("end", details, "rest")
@@ -3146,7 +3145,12 @@ def _render_history():
         hist_scroll.grid()
     else:
         hist_scroll.grid_remove()
+    if app.history and t.winfo_width() > 1 and widest > t.winfo_width() - 4:
+        hist_xscroll.grid()
+    else:
+        hist_xscroll.grid_remove()
     t.yview_moveto(0)
+    t.xview_moveto(0)
 
 
 def add_history(status, file_name, cleaner, rows=None, elapsed=None, warns=0, output=None):
@@ -5371,13 +5375,31 @@ if __name__ == "__main__":
     hist_text = tk.Text(hist_body, height=3, bg=CARD_BG, fg=LOG_TEXT, bd=0, highlightthickness=0, wrap="none",
                         cursor="arrow", font=("Segoe UI", -px(11)), padx=0, pady=1, takefocus=0, state="disabled")
     hist_text.grid(row=0, column=0, sticky="ew")
-    hist_scroll = tk.Scrollbar(hist_body, orient="vertical", command=hist_text.yview, width=px(8, hist_body),
-                               bd=0, highlightthickness=0, relief="flat", bg=CARD_BG, troughcolor=CARD_BG,
-                               activebackground=SURFACE_BG)
+    hist_scroll = ctk.CTkScrollbar(hist_body, orientation="vertical", command=hist_text.yview, width=12, height=10)
     hist_scroll.grid(row=0, column=1, sticky="ns", padx=(px(5, hist_body), 0))
     hist_text.configure(yscrollcommand=hist_scroll.set)
-    hist_text.bind("<MouseWheel>", lambda e: hist_text.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+    hist_xscroll = ctk.CTkScrollbar(hist_body, orientation="horizontal", command=hist_text.xview, width=10, height=12)
+    hist_xscroll.grid(row=1, column=0, sticky="ew")
+    hist_body.grid_rowconfigure(1, minsize=px(12, hist_body))   # reserved, so the card never changes height
+    hist_text.configure(xscrollcommand=hist_xscroll.set)
     hist_text.bind("<Configure>", lambda e: app.after_idle(_render_history))
+    wheel_rest = [0.0]
+
+    def _on_wheel(event, sideways=False):
+        """Wheel / touchpad over the history. Small touchpad movements add up instead of rounding to zero."""
+        wheel_rest[0] -= event.delta if sys.platform == "darwin" else event.delta / 120
+        steps = int(wheel_rest[0])
+        wheel_rest[0] -= steps
+        if steps:
+            if sideways:
+                hist_text.xview_scroll(steps * 6, "units")
+            else:
+                hist_text.yview_scroll(steps, "units")
+        return "break"
+
+    for widget in (hist_text, stats_card, hist_head, hist_body, session_summary):
+        widget.bind("<MouseWheel>", _on_wheel, add="+")
+        widget.bind("<Shift-MouseWheel>", lambda e: _on_wheel(e, sideways=True), add="+")
     hist_text.tag_configure("ok", foreground=SUCCESS_COLOR)
     hist_text.tag_configure("warn", foreground=WARNING_COLOR)
     hist_text.tag_configure("err", foreground=ERROR_COLOR)
