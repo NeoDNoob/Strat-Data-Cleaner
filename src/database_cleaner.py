@@ -967,6 +967,24 @@ def _build_run_stats(rows_in, rows_out, audit_df, unmapped_stores, accessory_row
     }
 
 
+def fill_blank_tags(df: pd.DataFrame) -> tuple:
+    """Splits the rows with a blank TAG between Offline and Online. With an odd count, Online gets the extra row.
+    In sheet order, the first half becomes Offline and the rest Online. Returns (df, offline count, online count)."""
+    if "TAG" not in df.columns:
+        return df, 0, 0
+    blank = df["TAG"].fillna("").astype(str).str.strip().eq("").to_numpy()
+    positions = np.flatnonzero(blank)
+    if not len(positions):
+        return df, 0, 0
+    offline = len(positions) // 2
+    df = df.copy()
+    col = df.columns.get_loc("TAG")
+    df["TAG"] = df["TAG"].astype(object)
+    df.iloc[positions[:offline], col] = "Offline"
+    df.iloc[positions[offline:], col] = "Online"
+    return df, offline, len(positions) - offline
+
+
 def date_range_label(dates):
     """'MM-DD-YYYY_MM-DD-YYYY' from the earliest and latest valid date, or None when there are no dates."""
     ts = pd.to_datetime(pd.Series(dates), errors="coerce").dropna()
@@ -1148,6 +1166,11 @@ def process_database(input_file_path: str, progress=None) -> tuple[int, str, dic
         zero_df["REMOVAL_REASON"] = "Zero Sale Amount / Price"
         audit_log.append(zero_df)
         df = df[~zero_price_mask].copy()
+
+    # Done after every removal, so the split is based on the rows that are really in the cleaned sheet
+    df, offline_filled, online_filled = fill_blank_tags(df)
+    if offline_filled + online_filled:
+        say(f"Filled {offline_filled + online_filled} blank TAG rows: {offline_filled} Offline, {online_filled} Online")
 
     say("Writing Excel file…")
     audit_df = None

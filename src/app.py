@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.20.37"
+APP_VERSION = "v3.20.39"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1708,6 +1708,20 @@ def _mac_bundle():
     return None
 
 
+def _mac_install_target():
+    """Where the new .app goes. Normally over the running one. A downloaded, unsigned app that was never moved runs
+    from a read-only temporary copy (macOS "App Translocation"), and some folders are not writable: then the update
+    is installed into /Applications, or ~/Applications when that is not writable either."""
+    bundle = _mac_bundle()
+    if "/AppTranslocation/" not in str(bundle) and os.access(bundle.parent, os.W_OK):
+        return bundle
+    folder = Path("/Applications")
+    if not os.access(folder, os.W_OK):
+        folder = Path.home() / "Applications"
+        folder.mkdir(exist_ok=True)
+    return folder / bundle.name
+
+
 def can_self_update():
     """The packaged Windows exe and the packaged macOS .app can replace themselves; running from source just opens
     the release page."""
@@ -1772,23 +1786,45 @@ def check_for_update(force=False):
         return {"status": "error", "reason": _explain_net_error(exc)}
 
 
+def _download_with_curl(url, dest, total, progress_cb=None):
+    """macOS: the system curl uses the operating system's certificates. Progress is read from the growing file."""
+    proc = subprocess.Popen(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60",
+                             "-A", _UA["User-Agent"], "-o", str(dest), url],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while proc.poll() is None:
+        if progress_cb and os.path.exists(dest):
+            progress_cb(os.path.getsize(dest), total)
+        time.sleep(0.2)
+    if proc.returncode:
+        raise IOError(f"curl could not download the update (exit code {proc.returncode})")
+
+
 def download_update(asset, dest, progress_cb=None):
     """Download the release asset to dest and verify it (size, SHA-256 when GitHub provides it, file header).
     Raises on any problem; the caller deletes the partial file."""
     total = int(asset.get("size") or 0)
-    sha = hashlib.sha256()
-    done = 0
-    req = urllib.request.Request(asset["url"], headers=_UA)
-    with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
+    try:
+        req = urllib.request.Request(asset["url"], headers=_UA)
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp, open(dest, "wb") as f:
+            got = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if progress_cb:
+                    progress_cb(got, total)
+    except Exception as first:
+        if sys.platform != "darwin":
+            raise
+        update_trace(f"download: urllib failed ({type(first).__name__}: {first}); retrying with curl")
+        _download_with_curl(asset["url"], dest, total, progress_cb)
+    done, sha = 0, hashlib.sha256()
+    with open(dest, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
             sha.update(chunk)
             done += len(chunk)
-            if progress_cb:
-                progress_cb(done, total)
     if total and done != total:
         raise IOError("the download was incomplete")
     want = (asset.get("sha256") or "").lower()
@@ -1826,7 +1862,8 @@ def _install_mac(download):
     if bundle is None:
         raise RuntimeError("the app is not running from an .app bundle")
     download = Path(download)
-    work = download.parent                       # <folder of the app>/.<App>-update/ : same disk, so the swap is a rename
+    work = download.parent                       # <target folder>/.<App>-update/ : same disk, so the swap is a rename
+    target = work.parent / bundle.name           # see _mac_install_target
     stage = work / "staged"
     mount = work / "mnt"
     mounted = False
@@ -1850,15 +1887,18 @@ def _install_mac(download):
             raise RuntimeError("no Mac app was found inside the download")
         subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(new_app)], capture_output=True)   # best effort
 
-        old = bundle.with_name(bundle.name + ".old")
-        update_trace(f"install(mac): bundle={bundle} new={new_app}")
+        old = target.with_name(target.name + ".old")
+        update_trace(f"install(mac): running={bundle} target={target} new={new_app}")
         shutil.rmtree(old, ignore_errors=True)
-        os.replace(bundle, old)
+        had_old = target.exists()
+        if had_old:
+            os.replace(target, old)
         try:
-            os.replace(new_app, bundle)
+            os.replace(new_app, target)
         except Exception as e:
             update_trace(f"install(mac): FAILED to move the new app into place ({e!r}); restoring the original")
-            os.replace(old, bundle)
+            if had_old:
+                os.replace(old, target)
             raise
         update_trace("install(mac): new app is now in place")
     finally:
@@ -1867,9 +1907,9 @@ def _install_mac(download):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _relaunch_mac():
+def _relaunch_mac(target=None):
     """macOS: a small detached shell waits for this process to exit, deletes the old copy and opens the new app."""
-    bundle = _mac_bundle()
+    bundle = Path(target or _mac_bundle())
     old = bundle.with_name(bundle.name + ".old")
     script = ('i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.3; i=$((i+1)); done; '
               'rm -rf "$2"; open -n "$3"')
@@ -1904,7 +1944,7 @@ def install_downloaded_update(new_path, exe=None):
 def relaunch_app(exe=None):
     """Start the (new) exe as a separate process. Raises if it cannot be started."""
     if sys.platform == "darwin":
-        return _relaunch_mac()
+        return _relaunch_mac(exe)
     exe = str(exe or sys.executable)
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"    # the new exe must unpack itself, not reuse our temp folder
@@ -4901,6 +4941,97 @@ def ask_brand_model_dates(mode):
     return res
 
 
+def _meta_sheets(path):
+    """[(sheet name, data rows or None)] for every sheet whose header row is a Meta Ads export. Empty when the
+    sheets cannot be listed (CSV, legacy .xls, unreadable file): the cleaner then picks the sheet itself."""
+    if Path(path).suffix.lower() not in (".xlsx", ".xlsm"):
+        return []
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            found = []
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
+                    cells = {str(v).strip().lower() for v in row if v is not None and str(v).strip()}
+                    if cells:                      # the first non-empty row is the header
+                        if _META_HEADER <= cells:
+                            total = ws.max_row
+                            found.append((ws.title, total - 1 if total and total < 1048576 else None))
+                        break
+            return found
+        finally:
+            wb.close()
+    except Exception:
+        return []
+
+
+def ask_meta_sheet(file_name, sheets):
+    """Lets the user pick which Meta Ads sheet to clean. Returns the sheet name, or None when cancelled."""
+    if getattr(app, "_dialog_open", False):
+        return None
+    app._dialog_open = True
+    dialog = ctk.CTkToplevel(app)
+    dialog.withdraw()
+    try:
+        tk.Wm.wm_attributes(dialog, "-alpha", 0.0)
+    except Exception:
+        pass
+    dialog.title("Choose a sheet")
+    dialog.resizable(False, False)
+    dialog.configure(fg_color=NAVY_BLUE)
+    try:
+        dialog.iconbitmap(str(resource_path(os.path.join("assets", "strat_data_cleaner.ico"))))
+    except Exception:
+        pass
+    dialog.transient(app)
+    result = [None]
+    state = {"done": False}
+    choice = tk.StringVar(master=dialog, value=sheets[0][0])
+
+    def _close(value):
+        if state["done"]:
+            return
+        state["done"] = True
+        result[0] = value
+        dialog.destroy()
+
+    ctk.CTkLabel(dialog, text="Which sheet should be cleaned?", font=("Segoe UI", 14, "bold"), text_color=WHITE,
+                 anchor="w").pack(fill="x", padx=24, pady=(20, 4))
+    ctk.CTkLabel(dialog, text=f"{file_name} has {len(sheets)} Meta Ads sheets. Only the one you pick is used.",
+                 font=("Segoe UI", 11), text_color=MUTED_TEXT, wraplength=392, justify="left",
+                 anchor="w").pack(fill="x", padx=24, pady=(0, 8))
+    box = ctk.CTkScrollableFrame(dialog, fg_color=SURFACE_BG, height=140)
+    box.pack(fill="x", padx=24)
+    for name, rows in sheets:
+        text = name if rows is None else f"{name}  ({rows:,} rows)"
+        ctk.CTkRadioButton(box, text=text, variable=choice, value=name, font=("Segoe UI", 12), text_color=WHITE,
+                           fg_color=ACCENT_ORANGE, hover_color=HOVER_ORANGE).pack(anchor="w", padx=8, pady=5)
+
+    btns = ctk.CTkFrame(dialog, fg_color="transparent")
+    btns.pack(fill="x", padx=24, pady=(14, 20))
+    btns.grid_columnconfigure((0, 1), weight=1)
+    GradientButton(btns, text="Run cleaner", font=("Segoe UI", 12, "bold"), fg_color=ACCENT_ORANGE,
+                   hover_color=HOVER_ORANGE, gradient_to=ACCENT_GRADIENT_END, corner_radius=8, height=38,
+                   command=lambda: _close(choice.get()), bg=NAVY_BLUE).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+    ctk.CTkButton(btns, text="Cancel", font=("Segoe UI", 12, "bold"), fg_color=SURFACE_BG, hover_color=CANCEL_COLOR,
+                  text_color=WHITE, corner_radius=8, height=38,
+                  command=lambda: _close(None)).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+    dialog.bind("<Return>", lambda e: _close(choice.get()))
+    dialog.bind("<Escape>", lambda e: _close(None))
+    dialog.protocol("WM_DELETE_WINDOW", lambda: _close(None))
+    _show_dialog_settled(dialog, 440, 330)
+    try:
+        dialog.grab_set()
+    except Exception:
+        pass
+    try:
+        dialog.wait_window()
+    finally:
+        app._dialog_open = False
+    return result[0]
+
+
 def start_cleaner(c):
     """Confirms (unless turned off) and starts the chosen cleaner."""
     if getattr(app, "is_processing", False) or getattr(app, "_dialog_open", False):
@@ -4923,7 +5054,16 @@ def start_cleaner(c):
             warn_already_cleaned(c["label"])
             return
         force = True  # they just confirmed, so no second prompt
-    if is_bm:
+    meta_sheets = _meta_sheets(app.selected_path) if c["module"] == "meta_ads_cleaner" else []
+    if len(meta_sheets) > 1:
+        # Picking the sheet is also the confirmation for this run
+        sheet = ask_meta_sheet(Path(app.selected_path).name, meta_sheets)
+        if sheet is None:
+            log_message(f"{c['label']} cancelled before starting.")
+            return
+        options = {"sheet": sheet}
+        log_message(f"Meta Ads sheet: {sheet}")
+    elif is_bm:
         # The confirmation for this cleaner is the mode question itself (always asked: it decides the output)
         bm_choice = ask_brand_model_mode()
         if bm_choice is None:
@@ -5631,7 +5771,11 @@ if __name__ == "__main__":
         log_message("Update installed. Restarting...")
         update_trace("restarting")
         try:
-            relaunch_app()
+            target = _update.get("target")
+            if target and target != _mac_bundle():
+                log_message(f"The new version was installed to {target}. Open it from there from now on, "
+                            "and delete the old copy.")
+            relaunch_app(target)
         except Exception as e:
             update_trace(f"relaunch: FAILED ({e!r})")
             _update["updating"] = False
@@ -5673,15 +5817,15 @@ if __name__ == "__main__":
                                "close, and reopen on the new version.", allow_remember=False):
             return
         if sys.platform == "darwin":
-            bundle = _mac_bundle()
-            dest = bundle.with_name("." + bundle.stem + "-update") / (Path(asset["name"]).name or "update.zip")
+            target = _update["target"] = _mac_install_target()
+            dest = target.with_name("." + target.stem + "-update") / (Path(asset["name"]).name or "update.zip")
         else:
             dest = Path(sys.executable).with_name(Path(sys.executable).name + ".new")
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             with open(dest, "ab"):
                 pass                                    # fail early if the folder is not writable
-            if sys.platform == "darwin" and not os.access(bundle.parent, os.W_OK):
+            if sys.platform == "darwin" and not os.access(target.parent, os.W_OK):
                 raise OSError("the folder holding the app is not writable")
         except OSError:
             if sys.platform == "darwin":

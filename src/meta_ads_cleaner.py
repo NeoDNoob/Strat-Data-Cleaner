@@ -133,12 +133,16 @@ def _store_of(campaign):
     return None
 
 
-def _read_source(path, progress):
+def _read_source(path, progress, sheet=None):
     ext = Path(path).suffix.lower()
     if ext in ('.csv', '.txt'):
         df = pd.read_csv(path, sep=None, engine='python')
     else:
         sheets = pd.read_excel(path, sheet_name=None)
+        if sheet is not None:            # picked by the user in the app: use that sheet and no other
+            if sheet not in sheets:
+                raise ValueError(f'Sheet "{sheet}" was not found in the Meta Ads file. Was it renamed or removed?')
+            sheets = {sheet: sheets[sheet]}
         df = None
         for name, sh in sheets.items():
             cols = {str(c).strip().lower() for c in sh.columns}
@@ -600,7 +604,7 @@ def date_range_label(dates):
     return f"{ts.min():%m-%d-%Y}_{ts.max():%m-%d-%Y}"
 
 
-def process_meta_ads(file_path, retail_path=None, progress=None):
+def process_meta_ads(file_path, retail_path=None, progress=None, options=None):
     progress = progress or (lambda text: None)
     if not retail_path:
         raise ValueError('The Meta Ads Cleaner needs two files: the Meta Ads (Supermetrics) export and the retail '
@@ -612,7 +616,7 @@ def process_meta_ads(file_path, retail_path=None, progress=None):
         file_path, retail_path = retail_path, file_path          # picked in the wrong slots: just swap them
         progress('The two files were picked the other way round; using them as Meta Ads + retail.')
     progress('Reading Meta Ads export…')
-    df = _read_source(file_path, progress)
+    df = _read_source(file_path, progress, (options or {}).get('sheet'))
     rows_in = len(df)
     bad_dates = int(df['Date'].isna().sum())
     if bad_dates:
@@ -651,6 +655,10 @@ def process_meta_ads(file_path, retail_path=None, progress=None):
     range_label = date_range_label(pd.concat([daily['Date'], retail_data['Date']], ignore_index=True)) \
         or f"{datetime.date.today() - datetime.timedelta(days=1):%m-%d-%Y}"
     out_path = out_dir / f'cleaned_meta_ads_{range_label}.xlsx'
+    counter = 1
+    while out_path.exists():             # another sheet with the same dates must not overwrite an earlier output
+        out_path = out_dir / f'cleaned_meta_ads_{range_label} ({counter}).xlsx'
+        counter += 1
     _write_workbook(out_path, summary, daily, removed, kept, df, retail_data, retail_audit, retail_info)
 
     removed_stats = []
