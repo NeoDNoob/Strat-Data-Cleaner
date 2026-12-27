@@ -36,7 +36,7 @@ except ImportError:
     winsound = None
 
 if TYPE_CHECKING:  # never runs; lets PyInstaller discover the cleaner modules that the worker imports by name
-    import cadence_cleaner, existing_db_cleaner, brand_model_cleaner, database_cleaner, meta_ads_cleaner, pending_monitoring_cleaner  # noqa: F401
+    import cadence_cleaner, existing_db_cleaner, brand_model_cleaner, database_cleaner, meta_ads_cleaner, daily_sale_analyzer  # noqa: F401
 
 # --- Fix Taskbar Icon Grouping on Windows ---
 try:
@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.20.39"
+APP_VERSION = "v3.21.39"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -3617,14 +3617,8 @@ _CLEANER_HEADERS = {
     "database_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX"},
     "brand_model_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX", "BRAND", "LONG_DESCRIPTION"},
     "existing_db_cleaner": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "SALE_AMOUNT"},   # a file the Database Cleaner made
-    "pending_monitoring_cleaner": {"DATE", "CUSTOMER_NAME", "CONTACT_NUMBER", "POSTED_BY", "ITEM_DESCRIPTION_(SOH)"},
+    "daily_sale_analyzer": {"STORE_NAME", "RCPT_DATE", "SOLD_QTY", "EXT_PRICE_W_TAX", "BRAND", "LONG_DESCRIPTION"},
 }
-# Pending Monitoring workbooks also come from stores with their own columns, so besides the SD2 header above the
-# workbook is recognised by its shape: a Summary or Reference/Lists sheet plus a sheet with a Date and a Status
-# column in its first rows (kept in sync with REFERENCE_NAMES / header_roles in pending_monitoring_cleaner.py).
-_PENDING_SUPPORT_SHEETS = {"summary", "reference", "references", "ref", "lists", "list", "dropdown", "dropdowns",
-                           "lookup", "lookups"}
-_PENDING_HEADER_ROWS = 10
 _SNIFF_ROWS = 100          # how far down the cleaners themselves look for the header row
 
 
@@ -3651,15 +3645,6 @@ def _modules_of_rows(rows):
     return found
 
 
-def _pending_store_rows(rows):
-    """True when one of the first rows reads like a store's header: a Date column and a Status column."""
-    for row in rows[:_PENDING_HEADER_ROWS]:
-        cells = [re.sub(r"[\s_]+", " ", str(v)).strip().lower() for v in row if v is not None and str(v).strip()]
-        if any(re.search(r"\bdate\b", c) for c in cells) and any(re.search(r"\bstatus\b", c) for c in cells):
-            return True
-    return False
-
-
 _sniff_fail = {}   # path -> why the columns could not be read (written by the sniff thread, shown by the UI)
 
 
@@ -3684,7 +3669,7 @@ def _sniff_file(path, on_step=None):
             step("Opening the workbook…")
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                kind, modules, names, store_like = None, set(), set(), False
+                kind, modules = None, set()
                 n_sheets = len(wb.worksheets)
                 for i, ws in enumerate(wb.worksheets, 1):
                     title = ws.title if len(ws.title) <= 24 else ws.title[:23] + "…"
@@ -3692,11 +3677,6 @@ def _sniff_file(path, on_step=None):
                     rows = list(ws.iter_rows(min_row=1, max_row=_SNIFF_ROWS, values_only=True))
                     kind = kind or _kind_of_rows(rows[:15])
                     modules |= _modules_of_rows(rows)
-                    names.add(ws.title.strip().lower())
-                    store_like = store_like or _pending_store_rows(rows)
-                step("Matching the columns to the cleaners…")
-                if store_like and names & _PENDING_SUPPORT_SHEETS:
-                    modules.add("pending_monitoring_cleaner")
                 return (kind or "other"), modules
             finally:
                 wb.close()
@@ -5039,6 +5019,10 @@ def start_cleaner(c):
     if not _cleaner_available(c):
         _explain_unavailable(c)
         return
+    if c["module"] == "daily_sale_analyzer":
+        import daily_sale_analyzer
+        daily_sale_analyzer.open_analyzer(sys.modules[__name__], app.selected_path)
+        return
     extra = app.retail_path if c.get("two_file") else None
     name = Path(app.selected_path).name
     if extra:
@@ -5388,7 +5372,7 @@ if __name__ == "__main__":
                                  border_color=CADENCE_ACCENT, state="disabled", **button_style)
     database_btn = GradientButton(btn_frame, text="Database Cleaner", fg_color=DB_COLOR, hover_color=DB_HOVER,
                                   border_color=DB_ACCENT, state="disabled", **button_style)
-    pending_btn = GradientButton(btn_frame, text="Pending Monitoring Cleaner", fg_color=PENDING_COLOR, hover_color=PENDING_HOVER,
+    pending_btn = GradientButton(btn_frame, text="Daily Sale Analyzer", fg_color=PENDING_COLOR, hover_color=PENDING_HOVER,
                                  border_color=PENDING_ACCENT, state="disabled", **button_style)
     existing_db_btn = GradientButton(btn_frame, text="Existing DB Cleaner", fg_color=EXISTING_DB_COLOR, hover_color=EXISTING_DB_HOVER,
                                      border_color=EXISTING_DB_ACCENT, state="disabled", **button_style)
@@ -5404,8 +5388,8 @@ if __name__ == "__main__":
          "accent": CADENCE_ACCENT, "module": "cadence_cleaner", "func": "process_cadence", "desc": "Cadence report. Adds CATEGORY, CHANNEL and PRODUCT_TAG (Raptor, EcoFlow, Insta360, Oura). Offsets returns and rolls up interest and accessories."},
         {"btn": database_btn, "label": "Database Cleaner", "color": DB_COLOR, "hover": DB_HOVER,
          "accent": DB_ACCENT, "module": "database_cleaner", "func": "process_database", "desc": "Database export with standard store names (e.g. Altitude Alabang Town Center). Offsets returns and rolls up interest and accessories."},
-        {"btn": pending_btn, "label": "Pending Monitoring Cleaner", "color": PENDING_COLOR, "hover": PENDING_HOVER,
-         "accent": PENDING_ACCENT, "module": "pending_monitoring_cleaner", "func": "process_pending_monitoring", "desc": "Pending Monitoring workbook, any store layout (each sheet is read by its own headers). Outputs only the store sheets (Summary and PROC removed; Reference kept for the dropdowns), trims empty formatting, tidies Status colours and dropdowns (keeping each store's own), fixes status spelling and typo'd dates. Lists what needs a manual check."},
+        {"btn": pending_btn, "label": "Daily Sale Analyzer", "color": PENDING_COLOR, "hover": PENDING_HOVER,
+         "accent": PENDING_ACCENT, "module": "daily_sale_analyzer", "func": "open_analyzer", "desc": "Cleans the sales export like the Brand-Model Cleaner, checks PRISM sync against your actual sellout, and writes the daily highlights."},
         {"btn": existing_db_btn, "label": "Existing DB Cleaner", "color": EXISTING_DB_COLOR, "hover": EXISTING_DB_HOVER,
          "accent": EXISTING_DB_ACCENT, "module": "existing_db_cleaner", "func": "process_existing_database", "desc": "Re-cleans a database file you already cleaned (reads its DatabaseCleanTable): refreshes month/week/quarter, offsets returns, rolls up interest and accessories."},
         {"btn": brand_model_btn, "label": "Brand-Model Cleaner", "color": BRAND_MODEL_COLOR, "hover": BRAND_MODEL_HOVER,

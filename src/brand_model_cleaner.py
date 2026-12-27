@@ -1808,7 +1808,7 @@ def _format_sheet(ws, table_name, style) -> None:
     format_date_columns(ws)
 
 
-def process_brand_model(input_file_path: str, progress=None, options=None) -> tuple[int, str, dict]:
+def process_brand_model(input_file_path: str, progress=None, options=None, return_frame=False) -> tuple[int, str, dict]:
     input_path = Path(input_file_path)
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found:\n{input_path}")
@@ -1954,6 +1954,9 @@ def process_brand_model(input_file_path: str, progress=None, options=None) -> tu
 
     # ---- the trimmed output: only OUTPUT_COLUMNS ----
     trimmed = df[[c for c in OUTPUT_COLUMNS if c in df.columns]].copy()
+
+    if return_frame:        # Daily Sale Analyzer: same cleaning, no workbook written
+        return trimmed
 
     say("Writing Excel file…")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
