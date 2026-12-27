@@ -653,6 +653,40 @@ def remove_customer_sale_return_pairs(df: pd.DataFrame, audit_log: list, price_c
 
 
 # =========================================================
+# ASSOCIATE CLEANING
+# =========================================================
+
+# Position spellings -> one standard spelling. Whole words only, any letter case.
+# Add the variants found in your data here: (pattern, standard spelling).
+ASSOCIATE_POSITION_ALIASES = (
+    (r"SALES\s*ASSOC(?:IATE)?\.?", "SALES ASSOCIATE"),
+    (r"PROMO\s*DI[SZ]ER", "PROMODISER"),
+    (r"(?:SUPERVISOR|SUPVR\.?|SUPV\.?)", "SUPERVISOR"),
+    (r"(?:ASSISTANT|ASST\.?)\s*(?:STORE\s*)?(?:MANAGER|MGR\.?)", "ASSISTANT STORE MANAGER"),
+    (r"STORE\s*(?:MANAGER|MGR\.?)", "STORE MANAGER"),
+)
+# compiled once; the look-arounds stop a match inside a longer word (e.g. part of a surname)
+RE_ASSOCIATE_POSITIONS = [
+    (re.compile(rf"(?<!\w){pattern}(?!\w)", re.IGNORECASE), standard)
+    for pattern, standard in ASSOCIATE_POSITION_ALIASES
+]
+RE_ZERO_WIDTH = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+
+
+def clean_associate_value(value: Any) -> Any:
+    """Standardizes position spellings and removes extra / trailing spaces. Non-text cells are left as they are."""
+    if not isinstance(value, str):
+        return value
+    text = " ".join(RE_ZERO_WIDTH.sub("", value).split())   # also handles tabs, line breaks, non-breaking spaces
+    for pattern, standard in RE_ASSOCIATE_POSITIONS:
+        text = pattern.sub(standard, text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"[\s,\-|/]+$", "", text)                 # leftover separators after the last word
+    return text or None
+
+
+# =========================================================
 # STORE MASKING
 # =========================================================
 
@@ -968,6 +1002,10 @@ def process_existing_database(input_file_path: str, progress=None) -> tuple[int,
     # Store masking runs first, so everything below (daily store totals, audit rows, output) sees the target store
     say("Masking store names…")
     df["STORE_NAME"] = mask_store_names(df["STORE_NAME"])
+
+    if "ASSOCIATE" in df.columns:     # done early so the main sheet and the audit log both get the cleaned value
+        say("Cleaning associates…")
+        df["ASSOCIATE"] = df["ASSOCIATE"].map(clean_associate_value)
 
     # Convert numeric columns early
     for col in NUMERIC_COLUMNS:
