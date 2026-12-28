@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.21.39"
+APP_VERSION = "v3.22.39"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -875,9 +875,12 @@ class GradientButton(tk.Canvas):
             self._gb_cap_key = key
             try:
                 text_w = tkfont.Font(root=self, font=self._scaled_font()).measure(self._gb_text)
-                self._gb_cap_ok = text_w <= w - 2 * (side + 2 * pad)
+                self._gb_cap_ok = text_w + side + 3 * pad <= w
+                # a label that would touch the hint moves left just enough to clear it
+                self._gb_cap_shift = max(0, (w + text_w) / 2 - (x0 - pad / 2)) if self._gb_cap_ok else 0
             except Exception:
-                self._gb_cap_ok = True
+                self._gb_cap_ok, self._gb_cap_shift = True, 0
+        self.coords(self._gb_txt, w / 2 - self._gb_cap_shift, h / 2)
 
         if self._gb_cap_items is None:
             rect = self.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline)
@@ -2930,7 +2933,9 @@ def set_cleaners_enabled(enabled, except_btn=None, stagger=False):
         b = c["btn"]
         if b is except_btn:
             continue
-        if enabled and _cleaner_available(c):
+        # the analyzer also works with no file loaded; it only locks while a loaded file is being cleaned
+        analyzer = c["module"] == "daily_sale_analyzer"
+        if (enabled or not getattr(app, "selected_path", None)) if analyzer else (enabled and _cleaner_available(c)):
             if stagger and _motion["on"] and b.cget("state") == "disabled":
                 _unlock_jobs.append(app.after(i * 45, lambda b=b, c=c: _enable_cleaner(b, c, pulse=True)))
             else:
@@ -3642,6 +3647,8 @@ def _modules_of_rows(rows):
     for row in rows:
         cells = {_norm_header(v) for v in row if v is not None and str(v).strip()}
         found |= {m for m, need in _CLEANER_HEADERS.items() if need <= cells}
+        if {"PERFORMANCE_BY_SALES_CHANNEL", "RETAIL_PERFORMANCE_DASHBOARD"} & cells:    # tracker or employee copy
+            found |= {"daily_sale_analyzer", "tracker"}
     return found
 
 
@@ -5012,16 +5019,27 @@ def ask_meta_sheet(file_name, sheets):
     return result[0]
 
 
+def _loaded_tracker():
+    """The loaded file's path when it is the sales tracker, else None."""
+    modules = getattr(app, "file_modules", None)
+    if isinstance(modules, set) and "tracker" in modules and not getattr(app, "retail_path", None):
+        return app.selected_path
+    return None
+
+
 def start_cleaner(c):
     """Confirms (unless turned off) and starts the chosen cleaner."""
     if getattr(app, "is_processing", False) or getattr(app, "_dialog_open", False):
         return
-    if not _cleaner_available(c):
-        _explain_unavailable(c)
-        return
     if c["module"] == "daily_sale_analyzer":
         import daily_sale_analyzer
-        daily_sale_analyzer.open_analyzer(sys.modules[__name__], app.selected_path)
+        tracker = _loaded_tracker()
+        # a loaded sales export is only pre-filled as the PRISM file for Daily Insight; nothing runs yet
+        prism = app.selected_path if not tracker and _cleaner_available(c) else None
+        daily_sale_analyzer.open_tracker(sys.modules[__name__], app, tracker, prism=prism)
+        return
+    if not _cleaner_available(c):
+        _explain_unavailable(c)
         return
     extra = app.retail_path if c.get("two_file") else None
     name = Path(app.selected_path).name
@@ -5356,15 +5374,28 @@ if __name__ == "__main__":
     step2_row, step2_badge, step2_title, step2_hint = make_step_row(left_col, 2, "CHOOSE A CLEANER")
     step2_row.pack(fill="x", pady=(0, 6))
 
-    btn_frame = ctk.CTkFrame(left_col, fg_color="transparent")
-    btn_frame.pack(fill="x", pady=(0, 8))
+    cleaners_card = ctk.CTkFrame(left_col, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER_COLOR)
+    cleaners_card.pack(fill="x", pady=(0, 8))
+    btn_frame = ctk.CTkFrame(cleaners_card, fg_color="transparent")
+    btn_frame.pack(fill="x", padx=5, pady=10)
+
+    # The analyzer is not a cleaner, so it has its own section: title on the left, button on the right
+    analyzer_card = ctk.CTkFrame(left_col, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER_COLOR)
+    analyzer_card.pack(fill="x", pady=(0, 6))
+    analyzer_card.grid_columnconfigure((0, 1), weight=1, uniform="analyzer")
+    analyzer_text = ctk.CTkFrame(analyzer_card, fg_color="transparent")
+    analyzer_text.grid(row=0, column=0, sticky="w", padx=14, pady=8)
+    ctk.CTkLabel(analyzer_text, text="SALES ANALYZER", font=("Segoe UI", 12, "bold"), text_color=SECTION_TEXT,
+                 height=18, anchor="w").pack(anchor="w")
+    ctk.CTkLabel(analyzer_text, text="Daily insights and tracker reports", font=("Segoe UI", 10),
+                 text_color=MUTED_TEXT, height=16, anchor="w").pack(anchor="w")
 
     button_style = {
         "font": ("Segoe UI", 12, "bold"),
         "text_color": WHITE,
         "corner_radius": 10,
         "height": 48,
-        "bg": NAVY_BLUE,
+        "bg": CARD_BG,
         "hover_pulse": True,      # the colour pulses while the pointer is over the button
     }
     _splash_step("Rendering buttons…", 0.50)
@@ -5372,7 +5403,7 @@ if __name__ == "__main__":
                                  border_color=CADENCE_ACCENT, state="disabled", **button_style)
     database_btn = GradientButton(btn_frame, text="Database Cleaner", fg_color=DB_COLOR, hover_color=DB_HOVER,
                                   border_color=DB_ACCENT, state="disabled", **button_style)
-    pending_btn = GradientButton(btn_frame, text="Daily Sale Analyzer", fg_color=PENDING_COLOR, hover_color=PENDING_HOVER,
+    pending_btn = GradientButton(analyzer_card, text="Daily Sale Analyzer", fg_color=PENDING_COLOR, hover_color=PENDING_HOVER,
                                  border_color=PENDING_ACCENT, state="disabled", **button_style)
     existing_db_btn = GradientButton(btn_frame, text="Existing DB Cleaner", fg_color=EXISTING_DB_COLOR, hover_color=EXISTING_DB_HOVER,
                                      border_color=EXISTING_DB_ACCENT, state="disabled", **button_style)
@@ -5380,7 +5411,9 @@ if __name__ == "__main__":
                                        border_color=BRAND_MODEL_ACCENT, state="disabled", **button_style)
     meta_ads_btn = GradientButton(btn_frame, text="Meta Ads Cleaner", fg_color=META_ADS_COLOR, hover_color=META_ADS_HOVER,
                                   border_color=META_ADS_ACCENT, state="disabled", **button_style)
-    cleaner_buttons = [cadence_btn, database_btn, pending_btn, existing_db_btn, brand_model_btn, meta_ads_btn]
+    grid_buttons = [cadence_btn, database_btn, existing_db_btn, brand_model_btn, meta_ads_btn]
+    cleaner_buttons = grid_buttons + [pending_btn]
+    pending_btn.grid(row=0, column=1, sticky="ew", padx=px(10), pady=px(8))
 
     # The module/function pairs are imported by name inside the worker process.
     CLEANERS = [
@@ -5388,19 +5421,21 @@ if __name__ == "__main__":
          "accent": CADENCE_ACCENT, "module": "cadence_cleaner", "func": "process_cadence", "desc": "Cadence report. Adds CATEGORY, CHANNEL and PRODUCT_TAG (Raptor, EcoFlow, Insta360, Oura). Offsets returns and rolls up interest and accessories."},
         {"btn": database_btn, "label": "Database Cleaner", "color": DB_COLOR, "hover": DB_HOVER,
          "accent": DB_ACCENT, "module": "database_cleaner", "func": "process_database", "desc": "Database export with standard store names (e.g. Altitude Alabang Town Center). Offsets returns and rolls up interest and accessories."},
-        {"btn": pending_btn, "label": "Daily Sale Analyzer", "color": PENDING_COLOR, "hover": PENDING_HOVER,
-         "accent": PENDING_ACCENT, "module": "daily_sale_analyzer", "func": "open_analyzer", "desc": "Cleans the sales export like the Brand-Model Cleaner, checks PRISM sync against your actual sellout, and writes the daily highlights."},
         {"btn": existing_db_btn, "label": "Existing DB Cleaner", "color": EXISTING_DB_COLOR, "hover": EXISTING_DB_HOVER,
          "accent": EXISTING_DB_ACCENT, "module": "existing_db_cleaner", "func": "process_existing_database", "desc": "Re-cleans a database file you already cleaned (reads its DatabaseCleanTable): refreshes month/week/quarter, offsets returns, rolls up interest and accessories."},
         {"btn": brand_model_btn, "label": "Brand-Model Cleaner", "color": BRAND_MODEL_COLOR, "hover": BRAND_MODEL_HOVER,
          "accent": BRAND_MODEL_ACCENT, "module": "brand_model_cleaner", "func": "process_brand_model", "desc": "Sales export with a MODEL column. Trimmed output (CHANNEL, STORE_NAME, dates, BRAND, MODEL, LONG_DESCRIPTION, SOLD_QTY, EXT_PRICE_W_TAX...) with all-caps store names, masked brands, interest and returns offset, and an audit."},
         {"btn": meta_ads_btn, "label": "Meta Ads Cleaner", "color": META_ADS_COLOR, "hover": META_ADS_HOVER,
          "accent": META_ADS_ACCENT, "module": "meta_ads_cleaner", "func": "process_meta_ads", "two_file": True, "desc": "Needs TWO files: Ctrl+click the Meta Ads (Supermetrics) export and a retail sales file in the browse window. Output: Meta Cleaned Data, Retail Data (with distinct online transactions), Reconciliation and Audit sheets."},
+        {"btn": pending_btn, "label": "Daily Sale Analyzer", "color": PENDING_COLOR, "hover": PENDING_HOVER,
+         "accent": PENDING_ACCENT, "module": "daily_sale_analyzer", "func": "open_analyzer", "desc": "Opens Tracker Report. A loaded PRISM export is pre-filled for Daily Insight."},
     ]
     for _c in CLEANERS:
         _c["btn"].configure(command=lambda c=_c: start_cleaner(c))
     for _i, _c in enumerate(CLEANERS):
         _c["btn"].set_keycap(str(_i + 1))      # the number-key shortcut, shown on the button itself
+
+    _enable_cleaner(pending_btn, CLEANERS[-1])      # usable from the start, no file needed
 
     # One-line description of whichever cleaner the pointer (or keyboard focus) is on.
     DESC_DEFAULT = "Hover over a cleaner to see what it is for."   # the number keys are on the buttons and in the footer
@@ -5844,7 +5879,8 @@ if __name__ == "__main__":
         (step1_row, (0, 6), (0, 4)),
         (upload_card, (0, 12), (0, 8)),
         (step2_row, (0, 6), (0, 4)),
-        (btn_frame, (0, 8), (0, 6)),
+        (cleaners_card, (0, 8), (0, 6)),
+        (analyzer_card, (0, 6), (0, 4)),
         (desc_frame, (0, 10), (0, 6)),
         (operation_card, (0, 12), (0, 8)),
         (step3_row, (0, 6), (0, 4)),
@@ -5977,19 +6013,19 @@ if __name__ == "__main__":
         inner_u = width_u - 2 * MAIN_PADX
         col_w = max((inner_u - PANE_GAP) * 0.6, MIN_LEFT) if mode == "dual" else inner_u
 
-        # 2) Cleaner buttons: 2 across normally, 4 across when the controls column is very wide
-        cols = 4 if col_w >= WIDE_COLS_BREAKPOINT else 2
+        # 2) Cleaner buttons: 3 across normally, 4 across when the controls column is very wide
+        cols = 4 if col_w >= WIDE_COLS_BREAKPOINT else 3
         if cols != _layout["cols"]:
             _layout["cols"] = cols
-            for c in range(4):
-                btn_frame.grid_columnconfigure(c, weight=1 if c < cols else 0, uniform="cleaners" if c < cols else "")
-            last_row = (len(cleaner_buttons) - 1) // cols
-            for i, b in enumerate(cleaner_buttons):
+            units = cols * 2          # each button spans two half-columns, so a short last row can be centred
+            for c in range(8):
+                btn_frame.grid_columnconfigure(c, weight=1 if c < units else 0, uniform="cleaners" if c < units else "")
+            last_row = (len(grid_buttons) - 1) // cols
+            short = cols * (last_row + 1) - len(grid_buttons)      # empty places in the last row
+            for i, b in enumerate(grid_buttons):
                 r, c = divmod(i, cols)
-                left = 0 if c == 0 else 7
-                right = 0 if c == cols - 1 else 7
-                bottom = 8 if r < last_row else 0
-                b.grid(row=r, column=c, sticky="ew", padx=(px(left), px(right)), pady=(0, px(bottom)))
+                b.grid(row=r, column=c * 2 + (short if r == last_row else 0), columnspan=2, sticky="ew",
+                       padx=px(5), pady=(0, px(8 if r < last_row else 0)))
 
         # 3) Footer
         place_footer(inner_u < FOOTER_STACK_INNER or _footer_overflows(inner_u))
@@ -6073,7 +6109,7 @@ if __name__ == "__main__":
                 pass
             if getattr(app, "is_processing", False):
                 return
-            if not getattr(app, "selected_path", None):
+            if not getattr(app, "selected_path", None) and CLEANERS[index]["module"] != "daily_sale_analyzer":
                 log_message("Warning: Please upload a retail file before running the cleaner.")
                 return
             start_cleaner(CLEANERS[index])
