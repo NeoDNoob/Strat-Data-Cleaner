@@ -1,12 +1,23 @@
 """Daily Sale Analyzer: cleans with the Brand-Model Cleaner's rules, then writes the sellout highlights."""
+import base64
 import ctypes
+import datetime
 import html
+import http.cookiejar
+import io
+import json
 import multiprocessing
 import tkinter as tk
 import tkinter.font as tkfont
 from concurrent.futures import ProcessPoolExecutor
 import os
+import subprocess
 import sys
+import tempfile
+import threading
+import urllib.parse
+import urllib.request
+from tkinter import filedialog
 
 
 SYNC_TOLERANCE = 10     # a difference from -10 to 10 pesos counts as synced
@@ -244,8 +255,15 @@ def cf_html(fragment):
     return header.format(start, first + len(body) + len(after), first, first + len(body)).encode() + before + body + after
 
 
-def copy_rich(window, text):
+def copy_rich(window, text, picture=None):
     """Puts both formatted and plain text on the clipboard. False when only plain text could be copied."""
+    fragment = to_html(text)
+    if picture is not None:        # the graph goes after the summary, above the target achievers
+        buf = io.BytesIO()
+        picture.save(buf, "PNG")
+        tag = f'<p><img width="800" src="data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"></p>'
+        at = fragment.find("<p><b>Stores that reached")
+        fragment = fragment[:at] + tag + fragment[at:] if at >= 0 else fragment + tag
     if sys.platform == "win32":
         user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
         for func, res, args in (
@@ -258,7 +276,7 @@ def copy_rich(window, text):
                 (user32.SetClipboardData, ctypes.c_void_p, (ctypes.c_uint, ctypes.c_void_p))):
             func.restype, func.argtypes = res, args
         formats = ((13, text.replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"),        # CF_UNICODETEXT
-                   (user32.RegisterClipboardFormatW("HTML Format"), cf_html(to_html(text)) + b"\0"))
+                   (user32.RegisterClipboardFormatW("HTML Format"), cf_html(fragment) + b"\0"))
         if user32.OpenClipboard(user32.GetParent(window.winfo_id())):
             try:
                 user32.EmptyClipboard()
@@ -327,7 +345,51 @@ def _window(ui, parent, title, width, height):
     ui.ctk.CTkLabel(win, text=title, font=("Segoe UI", 16, "bold"), text_color=ui.WHITE,
                     anchor="w").pack(fill="x", padx=20, pady=(16, 0))
     ui._show_dialog_settled(win, width, height)
+    _dark_titlebar(win)
     return win
+
+
+def _dark_titlebar(win):
+    """Windows only: a dark title bar, like the main window."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        on = ctypes.c_int(1)
+        for attr in (20, 19):       # 19 is the older Windows 10 number
+            if not ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), attr, ctypes.byref(on), 4):
+                break
+    except Exception:
+        pass
+
+
+def _dark(ui, widget):
+    """Gives widgets still on the default theme the main window's navy colours; explicit colours are kept."""
+    ctk = ui.ctk
+    theme = ctk.ThemeManager.theme
+    field = dict(fg_color=ui.LOG_BG, border_color=ui.BORDER_COLOR)
+    for child in widget.winfo_children():
+        kind = type(child).__name__
+        if kind == "CTkButton" and child.cget("fg_color") == theme[kind]["fg_color"]:
+            child.configure(fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR, text_color=ui.WHITE)
+        elif kind == "CTkEntry":
+            child.configure(text_color=ui.WHITE, **field)
+        elif kind == "CTkTextbox":
+            child.configure(text_color=ui.LOG_TEXT, border_width=1, **field)
+        elif kind == "CTkOptionMenu":
+            child.configure(fg_color=ui.SURFACE_BG, button_color=ui.BORDER_COLOR, button_hover_color=ui.ACCENT_ORANGE,
+                            dropdown_fg_color=ui.CARD_BG, dropdown_hover_color=ui.SURFACE_BG,
+                            dropdown_text_color=ui.WHITE, text_color=ui.WHITE)
+        elif kind == "CTkCheckBox":
+            child.configure(fg_color=ui.ACCENT_ORANGE, hover_color=ui.HOVER_ORANGE, border_color=ui.BORDER_COLOR,
+                            text_color=ui.WHITE)
+        elif kind == "CTkScrollableFrame":
+            if child.cget("fg_color") in (theme["CTkFrame"]["fg_color"], theme["CTkFrame"]["top_fg_color"]):
+                child.configure(fg_color=ui.NAVY_BLUE)
+            child.configure(scrollbar_button_color=ui.SURFACE_BG, scrollbar_button_hover_color=ui.BORDER_COLOR)
+        _dark(ui, child)
 
 
 def _button(ui, parent, text, command):
@@ -336,9 +398,102 @@ def _button(ui, parent, text, command):
                              command=command, bg=ui.NAVY_BLUE)
 
 
-def open_analyzer(ui, path):
+def _font(size, bold=False):
+    from PIL import ImageFont
+    for name in (("segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf") if bold
+                 else ("segoeui.ttf", "arial.ttf", "Arial.ttf", "DejaVuSans.ttf")):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _short(v):
+    if abs(v) >= 1e6:
+        return f"{v / 1e6:.2f}M"
+    return f"{v / 1e3:.1f}K" if abs(v) >= 1e3 else f"{v:,.0f}"
+
+
+def render_trend(df):
+    """Line graph of the total sellout of every sales date in the file, as a picture ready to paste."""
+    from PIL import Image, ImageDraw
+    totals = df.groupby("DAY")["EXT_PRICE_W_TAX"].sum().sort_index()
+    days, values = list(totals.index), [float(v) for v in totals]
+    w, h, left, right, top, bottom = 1600, 800, 130, 60, 130, 90
+    img = Image.new("RGB", (w, h), "white")
+    d = ImageDraw.Draw(img)
+    d.text((left, 30), "Daily Sellout Trend (PHP)", font=_font(36, True), fill="#0F172A")
+    d.text((left, 80), f"{_day(days[0])}, {days[0].year} to {_day(days[-1])}, {days[-1].year}",
+           font=_font(22), fill="#64748B")
+    low = min(0.0, min(values))
+    high = max(0.0, max(values))
+    span = (high - low) * 1.12 or 1.0
+
+    def x(i):
+        return left + 30 + (w - left - right - 60) * i / max(len(values) - 1, 1)
+
+    def y(v):
+        return h - bottom - (h - top - bottom) * (v - low) / span
+
+    for k in range(6):
+        v = low + span * k / 5
+        d.line([(left, y(v)), (w - right, y(v))], fill="#E2E8F0", width=1)
+        d.text((left - 12, y(v)), _short(v), font=_font(20), fill="#64748B", anchor="rm")
+    points = [(x(i), y(v)) for i, v in enumerate(values)]
+    d.line(points, fill="#2563EB", width=5, joint="curve")
+
+    last = len(values) - 1
+    every = max(1, -(-len(values) // 12))      # at most about 12 date labels
+    key_points = {0, last, values.index(max(values)), values.index(min(values))}
+    for i, (px_, py_) in enumerate(points):
+        d.ellipse([px_ - 6, py_ - 6, px_ + 6, py_ + 6], fill="#2563EB", outline="white", width=2)
+        if len(values) <= 14 or i in key_points:
+            d.text((px_, py_ - 14), _short(values[i]), font=_font(20, True), fill="#0F172A", anchor="ms")
+        if (last - i) % every == 0:            # counted from the end so the latest date is always labelled
+            d.text((px_, h - bottom + 16), f"{days[i]:%b} {days[i].day}", font=_font(20), fill="#475569",
+                   anchor="ma")
+    return img
+
+
+def copy_image(window, img):
+    """Puts the picture on the clipboard (Windows and macOS). False when it could not be copied."""
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "trend.png")
+            img.save(path)
+            script = f'set the clipboard to (read (POSIX file "{path}") as «class PNGf»)'
+            return subprocess.run(["osascript", "-e", script], capture_output=True).returncode == 0
+    if sys.platform != "win32":
+        return False
+    buf = io.BytesIO()
+    img.save(buf, "BMP")
+    data = buf.getvalue()[14:]      # CF_DIB is a BMP without its 14-byte file header
+    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    for func, res, args in (
+            (kernel32.GlobalAlloc, ctypes.c_void_p, (ctypes.c_uint, ctypes.c_size_t)),
+            (kernel32.GlobalLock, ctypes.c_void_p, (ctypes.c_void_p,)),
+            (kernel32.GlobalUnlock, ctypes.c_int, (ctypes.c_void_p,)),
+            (user32.GetParent, ctypes.c_void_p, (ctypes.c_void_p,)),
+            (user32.OpenClipboard, ctypes.c_int, (ctypes.c_void_p,)),
+            (user32.SetClipboardData, ctypes.c_void_p, (ctypes.c_uint, ctypes.c_void_p))):
+        func.restype, func.argtypes = res, args
+    if not user32.OpenClipboard(user32.GetParent(window.winfo_id())):
+        return False
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0002, len(data))
+        ctypes.memmove(kernel32.GlobalLock(handle), data, len(data))
+        kernel32.GlobalUnlock(handle)
+        return bool(user32.SetClipboardData(8, handle))     # 8 = CF_DIB
+    finally:
+        user32.CloseClipboard()
+
+
+def open_analyzer(ui, path, preset=None, parent=None):
+    """preset = (amounts by store, stores that hit target, note) read from the tracker."""
     ctk = ui.ctk
-    win = _window(ui, ui.app, "Daily Sale Analyzer", 620, 620)
+    win = _window(ui, parent or ui.app, "Daily Insight" if preset else "Daily Sale Analyzer", 620, 620)
     status = ctk.CTkLabel(win, text="Cleaning the file…", font=("Segoe UI", 11), text_color=ui.MUTED_TEXT,
                           anchor="w", justify="left", wraplength=570)
     status.pack(fill="x", padx=20, pady=(2, 8))
@@ -346,10 +501,15 @@ def open_analyzer(ui, path):
     bar.pack(fill="x", padx=20)
     bar.start()
 
+    if not preset:
+        ctk.CTkButton(win, text="Tracker report…", fg_color=ui.SURFACE_BG,
+                      command=lambda: open_tracker(ui, win)).pack(anchor="e", padx=20, pady=6)
+        _dark(ui, win)
+
     def form(df):
         bar.destroy()
         last, _ = latest_days(df)
-        stores = ordered_stores(df["STORE_NAME"].unique())
+        stores = ordered_stores(set(df["STORE_NAME"].unique()) | set(preset[0] if preset else ()))
         help_text = (f"Latest date: {_day(last)}. Click the first amount and press Ctrl+V to paste a column "
                      "from Excel. Tick the stores that hit their target.")
         status.configure(text=help_text)
@@ -427,6 +587,15 @@ def open_analyzer(ui, path):
         _button(ui, foot, "Generate report", generate).pack(side="right")
         ctk.CTkButton(foot, text="Clear amounts", fg_color=ui.SURFACE_BG, hover_color=ui.CANCEL_COLOR,
                       height=38, command=clear).pack(side="left")
+        if preset:
+            amounts, hit_stores, note = preset
+            for store, entry, hit in zip(stores, entries, ticks):
+                if store in amounts:
+                    entry.insert(0, f"{amounts[store]:,.2f}")
+                hit.set(store in hit_stores)
+            status.configure(text=f"{note} PRISM latest date: {_day(last)}. Check both are the same day, "
+                                  "then review the amounts and ticks.")
+        _dark(ui, win)
         focus(0)
 
     def show(report):
@@ -451,11 +620,32 @@ def open_analyzer(ui, path):
             if span:
                 box.tag_add("head", f"{n}.{span[0]}", f"{n}.{span[1]}")
 
+        from PIL import Image, ImageTk
+        graph = render_trend(_cache[key])
+        width = ui.px(780)
+        out.graph_photo = ImageTk.PhotoImage(graph.resize((width, graph.height * width // graph.width),
+                                                          Image.LANCZOS), master=out)   # kept so Tk keeps it
+        at = box.search("Stores that reached their daily targets:", "1.0") or "end"
+        box.insert(at, "\n")
+        box.image_create(at, image=out.graph_photo)
+
+        def copy_graph():
+            ok = copy_image(out, graph)
+            ui.show_toast("Graph copied" if ok else "Could not copy the graph", "success" if ok else "warning")
+
         def copy():
-            rich = copy_rich(out, text.get("1.0", "end-1c"))
+            rich = copy_rich(out, text.get("1.0", "end-1c"), graph)
             ui.show_toast("Report copied with formatting" if rich else "Report copied as plain text", "success")
 
+        def done():
+            # From the tracker, also close the amounts form so Done lands on Tracker Report, like the other reports
+            go_back(win, parent) if preset and parent else go_back(out, win)
+
+        ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
+                      hover_color=ui.OPEN_BTN_HOVER, command=done).pack(side="right", padx=(10, 0))
         _button(ui, foot, "Copy report", copy).pack(side="right")
+        ctk.CTkButton(foot, text="Copy graph", fg_color=ui.SURFACE_BG, height=38, width=110,
+                      command=copy_graph).pack(side="right", padx=(0, 10))
 
         def open_data():
             if os.path.exists(_books.get(key, "")):
@@ -486,6 +676,7 @@ def open_analyzer(ui, path):
         data_btn = ctk.CTkButton(foot, text="Open cleaned data", fg_color=ui.OPEN_BTN_COLOR,
                                  hover_color=ui.OPEN_BTN_HOVER, height=38, command=open_data)
         data_btn.pack(side="left")
+        _dark(ui, out)
         ui.log_message("Success: sellout report generated.")
 
     key = (path, os.path.getmtime(path))
@@ -510,3 +701,686 @@ def open_analyzer(ui, path):
             form(_cache[key])
 
     poll()
+
+
+# ---- Tracker report ----
+SECTIONS = (  # key, heading in column C, title in the report
+    ("channel", "PERFORMANCE BY SALES CHANNEL", "PERFORMANCE BY SALES CHANNEL:"),
+    ("sd1", "SALES DIVISION 1", "SD1:"),
+    ("sd2", "SALES DIVISION 2", "SD2:"),
+    ("sd3", "SALES DIVISION 3", "SD3:"),
+    ("rank", "STORE RANKING BY MONTHLY ACHIEVEMENT", "STORE RANKING BY MONTHLY ACHIEVEMENT%:"),
+    ("team", "CONSOLIDATED RETAIL PERFORMANCE", "CONSOLIDATED RETAIL PERFORMANCE (By Sales Officer - Specialist)"),
+)
+INCLUDED = (  # section keys, label, description
+    (("channel",), "Channel Performance:", "Breakdown by sales channel"),
+    (("sd1", "sd2", "sd3"), "Division Summary:", "Results per Sales Division"),
+    (("rank",), "Store Rankings:", "Overall store standings"),
+    (("team",), "Team Performance:", "Officer & Specialist metrics"),
+)
+
+
+def build_message(date, keys):
+    """The morning message, listing only the ticked sections."""
+    lines = ["Good morning, everyone!", "",
+             f"Sharing the consolidated store performance report as of {date}, organized for quick reference "
+             "and seamless forwarding to executive GCs.", "", "What’s inside:"]
+    lines += [f"{BULLET}{label} {about}" for group, label, about in INCLUDED if set(group) & set(keys)]
+    return "\n".join(lines)
+
+
+def bold_part(line):
+    """(start, end) of the bold part of a message line, or None."""
+    if line.startswith(BULLET):
+        end = line.find(":")
+        return (len(BULLET), end + 1) if end >= 0 else None
+    return (0, len(line)) if line == "What’s inside:" else None
+
+
+def message_html(message):
+    out, listing = [], False
+    for line in message.split("\n"):
+        bullet = line.strip().startswith("•")
+        if bullet != listing:
+            out.append("<ul>" if bullet else "</ul>")
+            listing = bullet
+        span = bold_part(line)
+        start, end = span or (0, 0)
+        body = html.escape(line[:start]) + (f"<b>{html.escape(line[start:end])}</b>" if span else "") \
+            + html.escape(line[end:])
+        if bullet:
+            out.append(f"<li>{body.replace('•', '', 1).strip()}</li>")
+        else:
+            out.append(f"<p>{body or '&nbsp;'}</p>")
+    return "".join(out) + ("</ul>" if listing else "")
+
+
+def go_back(window, parent):
+    """Done: closes this preview only and returns to the window it came from."""
+    window.destroy()
+    if parent.winfo_exists():
+        parent.lift()
+        parent.focus_force()
+
+
+def download(link):
+    """Works only for 'anyone with the link' SharePoint / OneDrive links."""
+    parts = urllib.parse.urlsplit(link.strip())
+    query = urllib.parse.parse_qsl(parts.query) + [("download", "1")]
+    url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    with opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=90) as resp:
+        data = resp.read()
+    if data[:2] != b"PK":
+        raise ValueError("The link did not return a workbook. Download it and use Browse instead.")
+    path = os.path.join(tempfile.mkdtemp(), "tracker.xlsx")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def sheet_list(path):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        return {ws.title + ("" if ws.sheet_state == "visible" else "  (hidden)"): ws.title for ws in wb.worksheets}
+    finally:
+        wb.close()
+
+
+def find_ranges(path, sheet):
+    """{key: 'C10:Q87'} for every section heading found on the sheet."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    ws = openpyxl.load_workbook(path, data_only=True)[sheet]
+    text = {r: " ".join(str(ws.cell(r, 3).value or "").split()).upper() for r in range(1, ws.max_row + 1)}
+    starts = {}
+    for key, head, _ in SECTIONS:
+        for r, t in text.items():
+            if t.startswith(head) and not t.endswith("TOTAL"):
+                starts[key] = r
+                break
+    stops = set(starts.values()) | {r for r, t in text.items() if t in ("CHANNEL", "PERFORMANCE BY SALES DIVISION")}
+    out = {}
+    for key, first in starts.items():
+        # the channel table has its own "Channel" header two rows under the title
+        limit = min([r for r in stops if r > first + 3] + [ws.max_row + 1, first + 120])
+        last, right = first, 3
+        for r in range(first, limit):
+            used = [c for c in range(3, 21) if ws.cell(r, c).value not in (None, "")]
+            if used:
+                if key == "team" and r - last > 3:
+                    break
+                last, right = r, max(right, used[-1])
+        for m in ws.merged_cells.ranges:
+            if m.min_row <= last and m.max_row >= first and m.min_col <= right < m.max_col <= 20:
+                right = m.max_col
+        out[key] = f"C{first}:{get_column_letter(right)}{last}"
+    return out
+
+
+PS = """
+$ErrorActionPreference = 'Stop'
+$job = $env:TRACKER_JOB | ConvertFrom-Json
+$xl = New-Object -ComObject Excel.Application
+try {
+  $xl.Visible = $true; $xl.DisplayAlerts = $false; $xl.AutomationSecurity = 3
+  $wb = $xl.Workbooks.Open($job.path, 0, $true)
+  $ws = $wb.Worksheets.Item($job.sheet)
+  $ws.Visible = -1
+  if ($job.hide -or $job.blank) { if ($ws.ProtectContents) { $ws.Unprotect('') } }
+  foreach ($c in $job.hide) { $ws.Columns.Item([int]$c).Hidden = $true }
+  foreach ($a in $job.blank) { $null = $ws.Range($a).MergeArea.ClearContents() }
+  $tmp = $xl.Workbooks.Add()
+  foreach ($s in $job.sections) {
+    $r = $ws.Range($s.range)
+    $r.CopyPicture(1, 2)
+    $co = $tmp.Worksheets.Item(1).ChartObjects().Add(0, 0, $r.Width, $r.Height)
+    $co.Activate()
+    Start-Sleep -Milliseconds 400
+    $co.Chart.Paste()
+    $null = $co.Chart.Export($s.file, 'PNG')
+    $co.Delete()
+  }
+  $tmp.Close($false); $wb.Close($false)
+} finally { $xl.Quit() }
+"""
+
+
+MONEY_HEADERS = {"DAILY SALES", "DAILY TARGET", "MTD SALES", "MTD TARGET", "MONTHLY TARGET",
+                 "PROJECTED MONTH-END SALES"}
+
+
+def tracker_sellout(path, sheet):
+    """({store: daily sales}, {stores at 100% or more}) from the tracker's channel table."""
+    import openpyxl
+    ws = openpyxl.load_workbook(path, data_only=True)[sheet]
+
+    def text(r, c):
+        return " ".join(str(ws.cell(r, c).value or "").split()).upper()
+
+    def column(rows, title):
+        return next(((r, c) for r in rows for c in range(1, 21) if text(r, c) == title), (None, None))
+
+    head, sales = column(range(2, 20), "DAILY SALES")
+    if head is None:
+        raise ValueError("No “Daily Sales” column on this sheet.")
+    name_col = column((head, head - 1), "STORE NAME")[1]
+    rate = column((head,), "DAILY ACHIEVEMENT %")[1]
+    if name_col is None or rate is None:
+        raise ValueError("The “Store Name” or “Daily Achievement %” column was not found.")
+    amounts, hit = {}, set()
+    for r in range(head + 1, ws.max_row + 1):
+        if text(r, 3).startswith("PERFORMANCE BY SALES DIVISION"):
+            break
+        name = text(r, name_col)
+        value, share = ws.cell(r, sales).value, ws.cell(r, rate).value
+        if not name or "TOTAL" in name + text(r, 2) or not isinstance(value, (int, float)):
+            continue
+        name = store_name(name)
+        amounts[name] = float(value)
+        if isinstance(share, (int, float)) and share >= 1:
+            hit.add(name)
+    if not amounts:
+        raise ValueError("No daily sales were found on this sheet. Save the tracker in Excel and try again.")
+    return amounts, hit
+
+
+def employee_message(date, stores):
+    short = f"{date:%b} {date.day}"
+    lines = ["Good morning, team", "ENABLE RETAIL!", "",
+             f"Sharing the sales performance for Enable and UG stores from yesterday ({date:%m/%d/%Y})", "",
+             f"🎯 Daily Target Achievers ({short}):", ""]
+    lines += [f"{BULLET}{name}" for name in stores] or [f"No store reached 100% on {short}."]
+    return "\n".join(lines)
+
+
+def employee_capture(path, sheet):
+    """One picture of the dashboard for staff: Daily Sales and other peso columns hidden."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    ws = openpyxl.load_workbook(path, data_only=True)[sheet]
+
+    def text(r, c):
+        return " ".join(str(ws.cell(r, c).value or "").split()).upper()
+
+    head = next((r for r in range(2, 15) if any(text(r, c) == "DAILY SALES" for c in range(1, 21))), None)
+    if head is None:
+        raise ValueError("No “Daily Sales” header on this sheet, so no picture was taken.")
+    right = 2
+    for c in range(2, 30):
+        if text(head, c) or text(head - 1, c):
+            if c - right > 2:        # helper tables to the right of the dashboard are left out
+                break
+            right = c
+    for m in ws.merged_cells.ranges:
+        if m.min_row in (head - 1, head) and m.min_col <= right < m.max_col:
+            right = m.max_col
+    last = max(r for r in range(head, ws.max_row + 1) if text(r, 2) or text(r, 3))
+    hide = [c for c in range(2, right + 1) if text(head, c) in MONEY_HEADERS]
+    blank = [f"{get_column_letter(c)}{r}" for r in range(1, head) for c in range(1, right + 1)
+             if "WILL BE HIDDEN" in text(r, c)]
+    top = next(r for r in range(1, head) if any(text(r, c) for c in range(2, right + 1)))
+    file = os.path.join(tempfile.mkdtemp(), "employee_dashboard.png")
+    rate = next((c for c in range(2, right + 1) if text(head, c) == "DAILY ACHIEVEMENT %"), None)
+    if rate is None:
+        raise ValueError("No “Daily Achievement %” header on this sheet.")
+    achievers = []
+    for r in range(head + 1, last + 1):
+        value, name = ws.cell(r, rate).value, text(r, 3)
+        if name and "TOTAL" not in name + text(r, 2) and isinstance(value, (int, float)) and value >= 1:
+            achievers.append(name)
+    # the date typed on the sheet ("Sellout for the date"), else yesterday
+    date = next((v for r in range(1, head) for c in range(1, right + 1)
+                 if isinstance(v := ws.cell(r, c).value, datetime.datetime)),
+                datetime.date.today() - datetime.timedelta(days=1))
+    run_excel({"path": os.path.abspath(path), "sheet": sheet, "hide": hide, "blank": blank,
+               "sections": [{"range": f"B{top}:{get_column_letter(right)}{last}", "file": file}]})
+    return file, employee_message(date, achievers)
+
+
+def show_employee(ui, parent, file, message):
+    import shutil
+    from PIL import Image
+    ctk = ui.ctk
+    with Image.open(file) as source:
+        img = source.convert("RGB")
+    out = _window(ui, parent, "Employee Dashboard", 940, 680)
+    foot = ctk.CTkFrame(out, fg_color="transparent")
+    foot.pack(side="bottom", fill="x", padx=20, pady=12)
+    body = ctk.CTkScrollableFrame(out)
+    body.pack(fill="both", expand=True, padx=20, pady=8)
+    text = ctk.CTkTextbox(body, height=240, wrap="word", font=("Segoe UI", 13))
+    text.pack(fill="x", pady=(0, 10))
+    text.insert("1.0", message)
+
+    def copy_message():
+        out.clipboard_clear()
+        out.clipboard_append(text.get("1.0", "end-1c"))
+        ui.show_toast("Message copied", "success")
+
+    def copy_all():
+        words = text.get("1.0", "end-1c")
+        with open(file, "rb") as f:
+            data = base64.b64encode(f.read()).decode()
+        fragment = message_html(words) + f'<p><img width="{min(900, img.width)}" src="data:image/png;base64,{data}"></p>'
+        ok = copy_html(out, fragment, words)
+        ui.show_toast("Message and picture copied" if ok else "Could not copy. Copy each part instead",
+                      "success" if ok else "warning")
+
+    width = min(860, img.width)
+    ctk.CTkLabel(body, text="", image=ctk.CTkImage(light_image=img, size=(width, img.height * width // img.width))
+                 ).pack()
+
+    def copy():
+        ok = copy_image(out, img)
+        ui.show_toast("Picture copied" if ok else "Could not copy. Use Save PNG", "success" if ok else "warning")
+
+    def save():
+        target = filedialog.asksaveasfilename(parent=out, defaultextension=".png",
+                                              initialfile="employee_dashboard.png",
+                                              filetypes=(("PNG image", "*.png"),))
+        if target:
+            shutil.copyfile(file, target)
+
+    ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
+                  hover_color=ui.OPEN_BTN_HOVER, command=lambda: go_back(out, parent)).pack(side="right", padx=(10, 0))
+    _button(ui, foot, "Copy all", copy_all).pack(side="right")
+    ctk.CTkButton(foot, text="Copy image", height=38, width=110, command=copy).pack(side="right", padx=10)
+    ctk.CTkButton(foot, text="Copy message", height=38, command=copy_message).pack(side="left")
+    ctk.CTkButton(foot, text="Save PNG", height=38, width=110, fg_color=ui.SURFACE_BG,
+                  command=save).pack(side="left", padx=10)
+    _dark(ui, out)
+
+
+def run_excel(job):
+    done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", PS], capture_output=True, text=True,
+                          env=dict(os.environ, TRACKER_JOB=json.dumps(job)), timeout=240,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode:
+        raise RuntimeError("Excel could not take the pictures: " + done.stderr.strip()[:300])
+
+
+def capture(path, sheet, keys):
+    """[(title, png path)]. The workbook is opened read-only, so the tracker is never changed."""
+    ranges = find_ranges(path, sheet)
+    missing = [k for k in keys if k not in ranges]
+    if missing:
+        raise ValueError(f"Sections not found on “{sheet}”: {', '.join(missing)}")
+    folder = tempfile.mkdtemp()
+    items = [(k, title, os.path.join(folder, k + ".png")) for k, _, title in SECTIONS if k in keys]
+    job = {"path": os.path.abspath(path), "sheet": sheet,
+           "sections": [{"range": ranges[k], "file": f} for k, _, f in items]}
+    run_excel(job)
+    return [(title, f) for _, title, f in items]
+
+
+def _background(win, work, ok, fail):
+    box = {}
+
+    def run():
+        try:
+            box["ok"] = work()
+        except Exception as e:
+            box["err"] = e
+
+    def poll():
+        if not win.winfo_exists():
+            return
+        if "ok" in box:
+            ok(box["ok"])
+        elif "err" in box:
+            fail(box["err"])
+        else:
+            win.after(150, poll)
+
+    threading.Thread(target=run, daemon=True).start()
+    poll()
+
+
+# Default link to the staff copy of the tracker ("Retail Daily Sales (Temp)"); editable in the window
+EMPLOYEE_LINK = "https://enabledph-my.sharepoint.com/:x:/g/personal/admin_enable_ph/cQoCtUzU-hhrTrUmAFgx0WOKEgUDHQJ4MdsRXjr7Rujztt5IFw"
+
+
+def open_tracker(ui, parent, path=None, prism=None):
+    ctk = ui.ctk
+    win = _window(ui, parent, "Tracker Report", 680, 700)
+    state = {"path": None, "sheets": {}}
+    ctk.CTkLabel(win, text="Check the links or browse a file, choose what to include, then pick a report.", font=("Segoe UI", 11),
+                 text_color=ui.MUTED_TEXT, anchor="w").pack(fill="x", padx=20, pady=(0, 6))
+
+    def cancel(_event=None):
+        go_back(win, parent)
+
+    foot = ctk.CTkFrame(win, fg_color="transparent")
+    foot.pack(side="bottom", fill="x", padx=20, pady=(4, 14))
+    ctk.CTkButton(foot, text="Cancel", width=110, height=34, fg_color=ui.CANCEL_COLOR,
+                  hover_color=ui.CANCEL_HOVER, text_color=ui.WHITE, command=cancel).pack(side="right")
+    win.bind("<Escape>", cancel)
+
+    def card(title):
+        box = ctk.CTkFrame(win, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR, corner_radius=10)
+        box.pack(fill="x", padx=20, pady=4)
+        ctk.CTkLabel(box, text=title, font=("Segoe UI", 12, "bold"), text_color=ui.SECTION_TEXT, height=20,
+                     anchor="w").pack(fill="x", padx=12, pady=(8, 4))
+        return box
+
+    source = card("1. Tracker file")
+    boxes = ctk.CTkFrame(source, fg_color="transparent")
+    boxes.pack(fill="x", padx=12, pady=(0, 6))
+    boxes.grid_columnconfigure(1, weight=1)
+
+    def link_box(row, label, value, hint):
+        ctk.CTkLabel(boxes, text=label, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, anchor="w").grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+        box = ctk.CTkEntry(boxes, placeholder_text=hint)
+        box.grid(row=row, column=1, sticky="ew", pady=2)
+        if value:
+            box.insert(0, value)
+        return box
+
+    link = link_box(0, "Executive", ui.CONFIG.get("tracker_link", ""), "Paste the executive tracker link")
+    staff_link = link_box(1, "Employee", ui.CONFIG.get("employee_link", EMPLOYEE_LINK),
+                          "Empty = use the loaded file")
+    row = ctk.CTkFrame(source, fg_color="transparent")
+    row.pack(fill="x", padx=12, pady=(0, 10))
+
+    details = card("2. Sheet and report date")
+    fields = ctk.CTkFrame(details, fg_color="transparent")
+    fields.pack(fill="x", padx=12, pady=(0, 10))
+    menu = ctk.CTkOptionMenu(fields, values=["Check links or browse first"], width=300)
+    day = ctk.CTkEntry(fields, width=220)
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
+    day.insert(0, f"{yesterday:%B} {yesterday.day}, {yesterday.year}")
+    menu.pack(side="left")
+    day.pack(side="left", padx=(10, 0))
+
+    status = ctk.CTkLabel(win, text="", wraplength=570, justify="left", text_color=ui.MUTED_TEXT)
+
+    def fail(e):
+        status.configure(text=str(e))
+        ui.log_message(f"Error: Tracker report: {e}")
+
+    def loaded(result):
+        state["path"], state["sheets"] = result
+        names = list(state["sheets"])
+        wanted = (f"{yesterday:%B} {yesterday.year}".upper(), ui.CONFIG.get("tracker_sheet"))
+        pick = next((n for w in wanted for n in names if state["sheets"][n].strip() == w), names[0])
+        menu.configure(values=names)
+        menu.set(pick)
+        status.configure(text=f"{len(names)} sheets found. Check the sheet, then generate.")
+
+    def load(path):
+        state["path"] = None
+        status.configure(text="Loading the tracker…")
+        _background(win, lambda: (path, sheet_list(path)), loaded, fail)
+
+    def browse():
+        path = filedialog.askopenfilename(parent=win, filetypes=(("Excel", "*.xlsx *.xlsm"),))
+        if path:
+            load(path)
+
+    def check_links():
+        urls = {"Executive": link.get().strip(), "Employee": staff_link.get().strip()}
+        ui.CONFIG["tracker_link"], ui.CONFIG["employee_link"] = urls["Executive"], urls["Employee"]
+        ui.save_config(ui.CONFIG)
+        checker.configure(state="disabled")
+        status.configure(text="Checking both links…")
+
+        def test(url):
+            """(path, sheets, None) when the link gives a readable workbook, else (None, None, why not)."""
+            if not url:
+                return None, None, "no link pasted"
+            try:
+                path = download(url)
+                return path, sheet_list(path), None
+            except Exception as e:
+                return None, None, str(e)
+
+        def done(results):
+            checker.configure(state="normal")
+            path, sheets, _ = results["Executive"]
+            if path:
+                loaded((path, sheets))       # a working executive link is also loaded, ready to report
+            lines = []
+            for name, (_, _, error) in results.items():
+                lines.append(f"✗ {name}: {error}" if error else f"✓ {name}: accessible")
+                if error:
+                    ui.log_message(f"Error: Tracker report: {name} link: {error}")
+            status.configure(text="\n".join(lines))
+
+        _background(win, lambda: {name: test(url) for name, url in urls.items()}, done, fail)
+
+    checker = ctk.CTkButton(row, text="Check links", command=check_links)
+    checker.pack(side="left")
+    ctk.CTkButton(row, text="Browse file", fg_color=ui.SURFACE_BG, command=browse).pack(side="left", padx=8)
+
+    sections = card("3. Sections for the Executive Report")
+    grid = ctk.CTkFrame(sections, fg_color="transparent")
+    grid.pack(fill="x", padx=12, pady=(0, 8))
+    grid.grid_columnconfigure((0, 1), weight=1, uniform="sections")
+    ticks = {}
+    for i, (key, head, _) in enumerate(SECTIONS):
+        ticks[key] = ctk.BooleanVar(master=win, value=True)
+        ctk.CTkCheckBox(grid, text=head.title(), variable=ticks[key], font=("Segoe UI", 11)).grid(
+            row=i % 3, column=i // 3, sticky="w", pady=3)
+
+    def generate():
+        keys = [k for k, v in ticks.items() if v.get()]
+        if not state["path"] or not keys:
+            status.configure(text="Load a tracker and tick at least one section.")
+            return
+        sheet, path = state["sheets"][menu.get()], state["path"]
+        ui.CONFIG["tracker_sheet"] = sheet.strip()
+        ui.save_config(ui.CONFIG)
+        go.configure(state="disabled")
+        status.configure(text="Excel is taking the pictures. Please don't use copy and paste until it finishes.")
+
+        def done(shots):
+            go.configure(state="normal")
+            status.configure(text="Report ready. The pictures show the figures saved in the tracker.")
+            show_tracker(ui, win, build_message(day.get(), keys), shots)
+
+        def failed(e):
+            go.configure(state="normal")
+            fail(e)
+
+        _background(win, lambda: capture(path, sheet, keys), done, failed)
+
+    def employee():
+        url = staff_link.get().strip()
+        if not url and not state["path"]:
+            status.configure(text="Paste the employee link, or load a file first.")
+            return
+        ui.CONFIG["employee_link"] = url
+        ui.save_config(ui.CONFIG)
+        chosen = state["sheets"][menu.get()] if state["path"] else None
+        loaded_path = state["path"]
+        staff.configure(state="disabled")
+        status.configure(text="Making the employee report. Please don't use copy and paste until it finishes.")
+
+        def work():
+            if not url:
+                return employee_capture(loaded_path, chosen)
+            path = download(url)                       # fresh copy of the employee file every time
+            names = list(sheet_list(path).values())
+            month = f"{yesterday:%B} {yesterday.year}".upper()
+            wanted = [chosen] if chosen else [month, ui.CONFIG.get("tracker_sheet")]
+            sheet = next((n for w in wanted if w for n in names if n.strip() == w.strip()), None)
+            if sheet is None:
+                raise ValueError(f"The employee file has no “{(chosen or month).strip()}” sheet.")
+            return employee_capture(path, sheet)
+
+        def done(result):
+            staff.configure(state="normal")
+            status.configure(text="Employee report ready. Check it before posting.")
+            show_employee(ui, win, *result)
+
+        def failed(e):
+            staff.configure(state="normal")
+            fail(e)
+
+        _background(win, work, done, failed)
+
+    actions = ctk.CTkFrame(win, fg_color="transparent")
+    actions.pack(pady=10)
+    go = _button(ui, actions, "Executive Report", generate)
+    go.pack(side="left", padx=6)
+    staff = _button(ui, actions, "Employee Report", employee)
+    staff.pack(side="left", padx=6)
+
+    prism_row = ctk.CTkFrame(win, fg_color="transparent")
+
+    prefill = {"path": prism}       # the PRISM file loaded in the main window, if any
+
+    def use_prism(file):
+        if not state["path"]:
+            status.configure(text="Load the tracker first.")
+            return
+        sheet, path = state["sheets"][menu.get()], state["path"]
+        status.configure(text="Reading the tracker…")
+
+        def done(result):
+            status.configure(text="")
+            note = f"Actual sellout is from the “{sheet.strip()}” tracker sheet."
+            open_analyzer(ui, file, preset=(*result, note), parent=win)
+
+        _background(win, lambda: tracker_sellout(path, sheet), done, fail)
+
+    def upload_prism():
+        file = filedialog.askopenfilename(parent=win, title="Select the PRISM file",
+                                          filetypes=(("Sales files", "*.xlsx *.xlsm *.xls *.csv"),))
+        if file:
+            prefill["path"] = file
+            show_prefill()
+            use_prism(file)
+
+    chosen = ctk.CTkLabel(prism_row, text="", font=("Segoe UI", 11), text_color=ui.WHITE, wraplength=570)
+    choices = ctk.CTkFrame(prism_row, fg_color="transparent")
+    choices.pack(side="bottom")
+    ready = ctk.CTkButton(choices, text="Use this file", command=lambda: use_prism(prefill["path"]))
+    upload = ctk.CTkButton(choices, text="Upload PRISM file", command=upload_prism)
+    upload.pack(side="left", padx=4)
+
+    def show_prefill():
+        if not prefill["path"]:
+            return
+        chosen.configure(text=f"PRISM file: {os.path.basename(prefill['path'])}")
+        chosen.pack(pady=(0, 4))
+        ready.pack(side="left", padx=4, before=upload)
+        upload.configure(text="Choose another file")
+
+    show_prefill()
+    insight = _button(ui, actions, "Daily Insight", lambda: prism_row.pack(after=actions, pady=(0, 8)))
+    insight.pack(side="left", padx=6)
+    status.pack(fill="x", padx=20)
+    _dark(ui, win)
+    if path:
+        load(path)
+
+
+def show_tracker(ui, parent, intro, shots):
+    from PIL import Image
+    ctk = ui.ctk
+    out = _window(ui, parent, "Tracker Report Preview", 940, 680)
+    foot = ctk.CTkFrame(out, fg_color="transparent")
+    foot.pack(side="bottom", fill="x", padx=20, pady=12)
+    body = ctk.CTkScrollableFrame(out)
+    body.pack(fill="both", expand=True, padx=20, pady=8)
+    text = ctk.CTkTextbox(body, height=230, wrap="word")
+    text.pack(fill="x")
+    text.insert("1.0", intro)
+    box = text._textbox
+    font = tkfont.Font(family="Segoe UI", size=-ui.px(13))
+    box.configure(font=font)
+    box.tag_configure("bold", font=(font.actual("family"), -ui.px(13), "bold"))
+    box.tag_configure("bullet", lmargin2=font.measure(BULLET))
+    for n, line in enumerate(intro.split("\n"), 1):
+        if line.startswith(BULLET):
+            box.tag_add("bullet", f"{n}.0", f"{n}.end")
+        span = bold_part(line)
+        if span:
+            box.tag_add("bold", f"{n}.{span[0]}", f"{n}.{span[1]}")
+
+    def copy_text():
+        message = text.get("1.0", "end-1c")
+        if not copy_html(out, message_html(message), message):
+            out.clipboard_clear()
+            out.clipboard_append(message)
+        ui.show_toast("Message copied", "success")
+
+    def copy_picture(img):
+        ok = copy_image(out, img)
+        ui.show_toast("Picture copied" if ok else "Could not copy the picture", "success" if ok else "warning")
+
+    pictures, division_shown = [], False
+    heading = ("Segoe UI", 14, "bold")
+    for title, file in shots:
+        indent = 28 if title.startswith("SD") else 0
+        parent_title = None
+        if indent and not division_shown:
+            parent_title, division_shown = "PERFORMANCE BY SALES DIVISION:", True
+            ctk.CTkLabel(body, text=parent_title, font=heading, anchor="w").pack(fill="x", pady=(18, 0))
+        with Image.open(file) as source:
+            img = source.convert("RGB")
+        pictures.append((parent_title, title, indent, file, img))
+        ctk.CTkLabel(body, text=title, font=heading, anchor="w").pack(fill="x", padx=(indent, 0), pady=(14, 4))
+        width = min(860 - indent, img.width)
+        ctk.CTkLabel(body, text="", image=ctk.CTkImage(light_image=img, size=(width, img.height * width // img.width))
+                     ).pack(anchor="w", padx=(indent, 0))
+        ctk.CTkButton(body, text="Copy image", command=lambda i=img: copy_picture(i)
+                      ).pack(anchor="w", padx=(indent, 0), pady=4)
+
+    def copy_all():
+        message = text.get("1.0", "end-1c")
+        parts, plain = [message_html(message)], [message]
+        for parent_title, title, indent, file, img in pictures:
+            with open(file, "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+            if parent_title:
+                parts.append(f"<p><b>{parent_title}</b></p>")
+                plain.append(parent_title)
+            margin = f' style="margin-left:{indent}pt"' if indent else ""
+            parts.append(f"<p{margin}><b>{html.escape(title)}</b></p>")
+            parts.append(f'<p{margin}><img width="{min(900, img.width)}" src="data:image/png;base64,{data}"></p>')
+            plain.append(("    " if indent else "") + title)
+        ok = copy_html(out, "".join(parts), "\n\n".join(plain))
+        ui.show_toast("Full report copied" if ok else "Could not copy. Copy each part instead",
+                      "success" if ok else "warning")
+
+    ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
+                  hover_color=ui.OPEN_BTN_HOVER, command=lambda: go_back(out, parent)).pack(side="right", padx=(10, 0))
+    _button(ui, foot, "Copy full report", copy_all).pack(side="right")
+    ctk.CTkButton(foot, text="Copy message", command=copy_text).pack(side="left")
+    _dark(ui, out)
+
+
+def copy_html(window, fragment, plain):
+    """Windows only: formatted text with pictures on the clipboard."""
+    import ctypes
+    if os.name != "nt":
+        return False
+    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    for func, res, args in (
+            (kernel32.GlobalAlloc, ctypes.c_void_p, (ctypes.c_uint, ctypes.c_size_t)),
+            (kernel32.GlobalLock, ctypes.c_void_p, (ctypes.c_void_p,)),
+            (kernel32.GlobalUnlock, ctypes.c_int, (ctypes.c_void_p,)),
+            (user32.GetParent, ctypes.c_void_p, (ctypes.c_void_p,)),
+            (user32.OpenClipboard, ctypes.c_int, (ctypes.c_void_p,)),
+            (user32.RegisterClipboardFormatW, ctypes.c_uint, (ctypes.c_wchar_p,)),
+            (user32.SetClipboardData, ctypes.c_void_p, (ctypes.c_uint, ctypes.c_void_p))):
+        func.restype, func.argtypes = res, args
+    if not user32.OpenClipboard(user32.GetParent(window.winfo_id())):
+        return False
+    try:
+        user32.EmptyClipboard()
+        done = True
+        for kind, data in ((13, plain.replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"),
+                           (user32.RegisterClipboardFormatW("HTML Format"), cf_html(fragment) + b"\0")):
+            handle = kernel32.GlobalAlloc(0x0002, len(data))
+            ctypes.memmove(kernel32.GlobalLock(handle), data, len(data))
+            kernel32.GlobalUnlock(handle)
+            done = bool(user32.SetClipboardData(kind, handle)) and done
+        return done
+    finally:
+        user32.CloseClipboard()

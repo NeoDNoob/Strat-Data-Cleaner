@@ -1415,6 +1415,8 @@ def create_raptor_tag(desc: str) -> str:
         return "BAGS"
     elif any(k in desc for k in ["STORAGE", "BOX", "CONTAINER", "BIN"]):
         return "STORAGES"
+    elif any(k in desc for k in ["VOYAGER"]):
+        return "LUGGAGE"
     return RAPTOR_TAG_DEFAULT
 
 
