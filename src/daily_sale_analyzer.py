@@ -1115,7 +1115,7 @@ on run argv
             end repeat
             repeat with i from 5 to (count of argv) by 2
                 set stepName to "copying the picture of " & (item i of argv)
-                copy picture range (range (item i of argv) of ws) appearance screen format bitmap
+                copy picture (range (item i of argv) of ws) appearance screen format bitmap
                 delay 0.6
                 set stepName to "saving the picture of " & (item i of argv)
                 my savePicture(item (i + 1) of argv)
@@ -1129,12 +1129,22 @@ on run argv
 end run
 
 on savePicture(target)
-    set pngData to (the clipboard as «class PNGf»)
+    try
+        my writeData(the clipboard as «class PNGf», target)
+    on error
+        -- some Excel versions only put a TIFF picture on the clipboard, so convert that to PNG
+        set tiffPath to target & ".tiff"
+        my writeData(the clipboard as TIFF picture, tiffPath)
+        do shell script "sips -s format png " & quoted form of tiffPath & " --out " & quoted form of target
+    end try
+end savePicture
+
+on writeData(theData, target)
     set f to open for access (POSIX file target) with write permission
     set eof f to 0
-    write pngData to f
+    write theData to f
     close access f
-end savePicture
+end writeData
 """
 
 
