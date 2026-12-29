@@ -156,7 +156,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.22.39"
+APP_VERSION = "v3.22.40"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1922,6 +1922,49 @@ def _relaunch_mac(target=None):
                      start_new_session=True, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     update_trace(f"relaunch(mac): helper started for {bundle}")
+
+
+ROLLBACK_DIR = Path.home() / "StratDataCleaner_previous"    # one saved copy of the version before the last update
+
+
+def previous_backup():
+    """(path, version) of the saved earlier version, or None when there is nothing to go back to."""
+    pattern = "previous-*.zip" if sys.platform == "darwin" else "previous-*.exe"
+    for path in ROLLBACK_DIR.glob(pattern):
+        version = path.stem.split("-", 1)[1]
+        if version != APP_VERSION:
+            return path, version
+    return None
+
+
+def backup_current_version():
+    """Saves the running app before an update replaces it. Raises when it cannot, so no update goes in without one."""
+    ROLLBACK_DIR.mkdir(parents=True, exist_ok=True)
+    mac = sys.platform == "darwin"
+    final = ROLLBACK_DIR / f"previous-{APP_VERSION}{'.zip' if mac else '.exe'}"
+    part = final.with_name(final.name + ".part")
+    if mac:
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", str(_mac_bundle()), str(part)],
+                       check=True, capture_output=True, timeout=600)
+    else:
+        shutil.copy2(sys.executable, part)
+    os.replace(part, final)
+    for old in ROLLBACK_DIR.glob("previous-*"):
+        if old != final:
+            old.unlink()
+
+
+def restore_previous_version(backup):
+    """Puts the saved copy back using the same swap as an update. Returns what relaunch_app needs."""
+    if sys.platform == "darwin":
+        target = _mac_install_target()
+        dest = target.with_name("." + target.stem + "-update") / "previous.zip"
+    else:
+        target, dest = None, Path(sys.executable).with_name(Path(sys.executable).name + ".new")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(backup, dest)
+    install_downloaded_update(dest)
+    return target
 
 
 def install_downloaded_update(new_path, exe=None):
@@ -5666,6 +5709,43 @@ if __name__ == "__main__":
     def _latest_txt(info):
         return "v" + ".".join(str(n) for n in info["version"])
 
+    def on_rollback():
+        found = previous_backup()
+        if not found or _update["updating"]:
+            return
+        if getattr(app, "is_processing", False):
+            log_message("Finish or cancel the current job before rolling back.")
+            return
+        backup, version = found
+        if not custom_askyesno("Roll back", f"Go back from {APP_VERSION} to {version}?\n\nThe app will close and "
+                               f"reopen. {APP_VERSION} will not be installed automatically again.",
+                               allow_remember=False):
+            return
+        _update["updating"] = True
+        # saved first: the restored version must already know not to reinstall this one
+        CONFIG["skip_version"] = list(_parse_version(APP_VERSION))
+        save_config(CONFIG)
+        try:
+            target = restore_previous_version(backup)
+        except Exception as e:
+            _update["updating"] = False
+            CONFIG.pop("skip_version", None)
+            save_config(CONFIG)
+            update_trace(f"rollback: FAILED ({e!r})")
+            log_message(f"Error: could not roll back ({e}).")
+            return
+        try:
+            relaunch_app(target)
+        except Exception as e:
+            log_message(f"Rolled back, but the app could not restart itself ({e}). Close it and open it again.")
+            return
+        app.after(400, on_close)
+
+    if can_self_update() and previous_backup():
+        ctk.CTkButton(footer_left, text=f"↩  Roll back to {previous_backup()[1]}", font=("Segoe UI", 10, "bold"),
+                      fg_color=SURFACE_BG, hover_color="#334155", text_color=WHITE, corner_radius=6, height=22,
+                      width=130, command=on_rollback).pack(side="left", padx=(px(8), 0))
+
     def _poll_update(tries=0):
         try:
             result = _update["q"].get_nowait()
@@ -5694,15 +5774,49 @@ if __name__ == "__main__":
             _update["info"] = info
             update_btn.set_rest("available", f"⬆  Update to {latest_txt}" if (can_self_update() and info.get("asset"))
                                 else f"⬆  Update available: {latest_txt}")
-            log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). Click the footer button to update.")
+            log_message(f"Update available: {latest_txt} (you have {APP_VERSION}). {_auto_note(info)}")
             first_line = next((ln.strip() for ln in (info.get("notes") or "").splitlines() if ln.strip()), "")
             if first_line:
                 log_message(f"{first_line[:140]}")
+            _auto_update()
         elif manual:
             update_btn.flash("current", "✓  You're up to date")
             log_message(f"Success: you are on the latest version ({APP_VERSION}).")
         elif update_btn.busy:                      # a silent startup check never leaves the chip stuck
             update_btn.set_state(*update_btn._rest)
+
+    def _can_auto(info):
+        # one automatic try per version: a release whose APP_VERSION was not raised would otherwise reinstall forever
+        return (can_self_update() and bool(info.get("asset")) and not _update.get("fallback")
+                and load_config().get("auto_update_tried") != _latest_txt(info)
+                and load_config().get("skip_version") != list(info.get("version") or []))
+
+    def _auto_note(info):
+        return ("It will install by itself once the app is idle." if _can_auto(info)
+                else "Click the footer button to update.")
+
+    def _auto_update():
+        """Installs the newer version without asking, but never in the middle of someone's work."""
+        info = _update["info"]
+        if not info or _update["updating"] or _update.get("waiting") or not _can_auto(info):
+            return
+        in_use = (getattr(app, "is_processing", False) or getattr(app, "selected_path", None)
+                  or any(isinstance(w, tk.Toplevel) and w.winfo_viewable() for w in app.winfo_children()))
+        if in_use:                       # look again in a minute
+            _update["waiting"] = True
+
+            def _retry():
+                _update["waiting"] = False
+                _auto_update()
+            app.after(60_000, _retry)
+            return
+        on_update_click(auto=True)
+
+    def _check_hourly():                  # for apps that are left open all day
+        start_update_check()
+        app.after(3_600_000, _check_hourly)
+
+    app.after(3_600_000, _check_hourly)
 
     def start_update_check(event=None, manual=False):
         if _update["busy"] or _update["updating"]:
@@ -5778,6 +5892,7 @@ if __name__ == "__main__":
 
     def _install_now(payload):
         try:
+            backup_current_version()
             install_downloaded_update(payload)
         except Exception as e:
             try:
@@ -5804,7 +5919,7 @@ if __name__ == "__main__":
             return
         app.after(400, on_close)
 
-    def on_update_click():
+    def on_update_click(auto=False):
         info = _update["info"]
         if not info:
             webbrowser.open(UPDATE_PAGE_URL)
@@ -5831,7 +5946,7 @@ if __name__ == "__main__":
             log_message("Finish or cancel the current job before updating.")
             return
         latest_txt = _latest_txt(info)
-        if not custom_askyesno("Update available",
+        if not auto and not custom_askyesno("Update available",
                                f"Update from {APP_VERSION} to {latest_txt}?\n\nThe app will download the update, "
                                "close, and reopen on the new version.", allow_remember=False):
             return
@@ -5852,6 +5967,10 @@ if __name__ == "__main__":
             log_message("This app's folder is read-only, so it cannot update itself. Opening the release page instead.")
             webbrowser.open(info.get("url") or UPDATE_PAGE_URL)
             return
+        if auto:
+            cfg = load_config()
+            cfg["auto_update_tried"] = latest_txt
+            save_config(cfg)
         update_trace(f"click: updating to {latest_txt}; exe={sys.executable}; asset={asset.get('name')} ({asset.get('size')} bytes)")
         _update["updating"] = True
         _update["dest"] = dest
