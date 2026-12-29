@@ -1107,18 +1107,18 @@ on run argv
                 my savePicture(item (i + 1) of argv)
             end repeat
             close wb saving no
-        on error message number code
+        on error errText number errNum
             close wb saving no
-            error message number code
+            error errText number errNum
         end try
     end tell
 end run
 
 on savePicture(target)
-    set picture to (the clipboard as «class PNGf»)
+    set pngData to (the clipboard as «class PNGf»)
     set f to open for access (POSIX file target) with write permission
     set eof f to 0
-    write picture to f
+    write pngData to f
     close access f
 end savePicture
 """
