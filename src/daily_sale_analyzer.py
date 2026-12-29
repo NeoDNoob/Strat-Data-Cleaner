@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from tkinter import filedialog
@@ -392,6 +393,28 @@ def _dark(ui, widget):
         _dark(ui, child)
 
 
+def _warning(ui, parent, title, message, detail):
+    """A pop-up in the app's own theme. It blocks the window behind it until closed (OK, Enter or Esc)."""
+    ctk = ui.ctk
+    win = _window(ui, parent, title, 480, 230)
+
+    def close(_event=None):
+        win.grab_release()
+        go_back(win, parent)
+
+    ctk.CTkButton(win, text="OK", width=110, height=34, fg_color=ui.ACCENT_ORANGE, hover_color=ui.HOVER_ORANGE,
+                  text_color=ui.WHITE, command=close).pack(side="bottom", anchor="e", padx=20, pady=14)
+    card = ctk.CTkFrame(win, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR, corner_radius=10)
+    card.pack(fill="both", expand=True, padx=20, pady=(10, 0))
+    for text, color in ((message, ui.WHITE), (detail, ui.MUTED_TEXT)):
+        ctk.CTkLabel(card, text=text, font=("Segoe UI", 12), text_color=color, wraplength=400, justify="left",
+                     anchor="w").pack(fill="x", padx=14, pady=(10, 0))
+    win.protocol("WM_DELETE_WINDOW", close)
+    win.bind("<Escape>", close)
+    win.bind("<Return>", close)
+    win.grab_set()
+
+
 def _button(ui, parent, text, command):
     return ui.GradientButton(parent, text=text, fg_color=ui.ACCENT_ORANGE, hover_color=ui.HOVER_ORANGE,
                              gradient_to=ui.ACCENT_GRADIENT_END, corner_radius=8, height=38, width=200,
@@ -763,14 +786,39 @@ def go_back(window, parent):
         parent.focus_force()
 
 
+def _fetch(url):
+    """The bytes behind url. Python on a Mac often has no root certificates, so certifi's bundle is used when present,
+    and the system curl (which uses the macOS certificates) is the last resort. Certificates are always checked."""
+    import ssl
+    context = ssl.create_default_context()
+    if sys.platform == "darwin":
+        try:
+            import certifi
+            context.load_verify_locations(certifi.where())
+        except ImportError:
+            pass
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context),
+                                         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    try:
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=90) as resp:
+            return resp.read()
+    except urllib.error.URLError as e:
+        if sys.platform != "darwin" or "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            raise
+    with tempfile.TemporaryDirectory() as folder:      # the empty cookie file keeps SharePoint's sign-in cookies
+        done = subprocess.run(["curl", "-fsSL", "--max-time", "90", "-A", "Mozilla/5.0", "-b", "",
+                               "-c", os.path.join(folder, "cookies"), url], capture_output=True, timeout=100)
+    if done.returncode:
+        raise IOError("Could not download the file: " + done.stderr.decode(errors="replace").strip()[:200])
+    return done.stdout
+
+
 def download(link):
     """Works only for 'anyone with the link' SharePoint / OneDrive links."""
     parts = urllib.parse.urlsplit(link.strip())
     query = urllib.parse.parse_qsl(parts.query) + [("download", "1")]
     url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    with opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=90) as resp:
-        data = resp.read()
+    data = _fetch(url)
     if data[:2] != b"PK":
         raise ValueError("The link did not return a workbook. Download it and use Browse instead.")
     path = os.path.join(tempfile.mkdtemp(), "tracker.xlsx")
@@ -849,6 +897,43 @@ try {
 
 MONEY_HEADERS = {"DAILY SALES", "DAILY TARGET", "MTD SALES", "MTD TARGET", "MONTHLY TARGET",
                  "PROJECTED MONTH-END SALES"}
+
+
+class NotUpdated(ValueError):
+    """The executive file has no daily total for yesterday yet."""
+
+
+def check_updated(path, day):
+    """Raises NotUpdated unless the month sheet for `day` has a Daily Total above zero in that date's row.
+    The sheet and both columns are found by name and header, because the columns move from month to month."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        month = f"{day:%b}".upper()
+        sheet = next((n for n in wb.sheetnames
+                      if (w := n.upper().split()) and len(w) == 2 and w[0].startswith(month) and w[1] == str(day.year)), None)
+        if sheet is None:
+            raise NotUpdated(f"There is no sheet for {day:%B %Y} yet.")
+        date_col = total_col = None
+        total = None
+        for row in wb[sheet].iter_rows(max_row=45, values_only=True):
+            for i, value in enumerate(row):
+                word = value.strip().upper() if isinstance(value, str) else None
+                if word == "DATE" and date_col is None:
+                    date_col = i
+                elif word == "DAILY TOTAL" and total_col is None:
+                    total_col = i
+            if None not in (date_col, total_col) and len(row) > max(date_col, total_col):
+                found = row[date_col]
+                if isinstance(found, datetime.datetime) and found.date() == day:
+                    total = row[total_col]
+                    break
+    finally:
+        wb.close()
+    if date_col is None or total_col is None:
+        raise ValueError(f"The “Date” or “Daily Total” column was not found on “{sheet.strip()}”.")
+    if not isinstance(total, (int, float)) or total <= 0:
+        raise NotUpdated(f"“{sheet.strip()}” has no daily total for {day:%B} {day.day}, {day.year}.")
 
 
 def tracker_sellout(path, sheet):
@@ -993,7 +1078,69 @@ def show_employee(ui, parent, file, message):
     _dark(ui, out)
 
 
+MAC_SCRIPT = """
+on run argv
+    set {bookPath, sheetName, hideList, blankList} to {item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv}
+    set AppleScript's text item delimiters to ","
+    set hideCells to text items of hideList
+    set blankCells to text items of blankList
+    tell application "Microsoft Excel"
+        activate
+        open workbook workbook file name bookPath read only true
+        set wb to active workbook
+        try
+            set ws to worksheet sheetName of wb
+            set visible of ws to sheet visible
+            activate object ws
+            try
+                unprotect ws password ""
+            end try
+            repeat with a in hideCells
+                if (a as text) is not "" then set hidden of entire column of range (a as text) of ws to true
+            end repeat
+            repeat with a in blankCells
+                if (a as text) is not "" then clear contents (merge area of range (a as text) of ws)
+            end repeat
+            repeat with i from 5 to (count of argv) by 2
+                copy picture range (range (item i of argv) of ws) appearance screen format bitmap
+                delay 0.6
+                my savePicture(item (i + 1) of argv)
+            end repeat
+            close wb saving no
+        on error message number code
+            close wb saving no
+            error message number code
+        end try
+    end tell
+end run
+
+on savePicture(target)
+    set picture to (the clipboard as «class PNGf»)
+    set f to open for access (POSIX file target) with write permission
+    set eof f to 0
+    write picture to f
+    close access f
+end savePicture
+"""
+
+
+def run_excel_mac(job):
+    from openpyxl.utils import get_column_letter
+    args = [job["path"], job["sheet"], ",".join(f"{get_column_letter(c)}1" for c in job.get("hide", [])),
+            ",".join(job.get("blank", []))]
+    for section in job["sections"]:
+        args += [section["range"], section["file"]]
+    done = subprocess.run(["osascript", "-"] + args, input=MAC_SCRIPT, capture_output=True, text=True, timeout=240)
+    if done.returncode:
+        error = done.stderr.strip()
+        if "-1743" in error:
+            error = "Allow this app to control Microsoft Excel in System Settings > Privacy & Security > Automation."
+        raise RuntimeError("Excel could not take the pictures: " + error[:300])
+
+
 def run_excel(job):
+    if sys.platform == "darwin":
+        return run_excel_mac(job)
     done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", PS], capture_output=True, text=True,
                           env=dict(os.environ, TRACKER_JOB=json.dumps(job)), timeout=240,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1100,6 +1247,12 @@ def open_tracker(ui, parent, path=None, prism=None):
     def fail(e):
         status.configure(text=str(e))
         ui.log_message(f"Error: Tracker report: {e}")
+        if isinstance(e, NotUpdated):
+            _warning(ui, win, "Update the executive file first", str(e),
+                     "Update and save the executive file, then click Check links (or Browse file) again.")
+
+    def fresh():                # yesterday by today's clock, even if the window stayed open overnight
+        return datetime.date.today() - datetime.timedelta(days=1)
 
     def loaded(result):
         state["path"], state["sheets"] = result
@@ -1185,7 +1338,7 @@ def open_tracker(ui, parent, path=None, prism=None):
             go.configure(state="normal")
             fail(e)
 
-        _background(win, lambda: capture(path, sheet, keys), done, failed)
+        _background(win, lambda: (check_updated(path, fresh()), capture(path, sheet, keys))[1], done, failed)
 
     def employee():
         url = staff_link.get().strip()
@@ -1245,7 +1398,7 @@ def open_tracker(ui, parent, path=None, prism=None):
             note = f"Actual sellout is from the “{sheet.strip()}” tracker sheet."
             open_analyzer(ui, file, preset=(*result, note), parent=win)
 
-        _background(win, lambda: tracker_sellout(path, sheet), done, fail)
+        _background(win, lambda: (check_updated(path, fresh()), tracker_sellout(path, sheet))[1], done, fail)
 
     def upload_prism():
         file = filedialog.askopenfilename(parent=win, title="Select the PRISM file",
@@ -1356,8 +1509,18 @@ def show_tracker(ui, parent, intro, shots):
 
 
 def copy_html(window, fragment, plain):
-    """Windows only: formatted text with pictures on the clipboard."""
+    """Formatted text with pictures on the clipboard (Windows and macOS)."""
     import ctypes
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as folder:
+            files = [os.path.join(folder, n) for n in ("report.html", "report.txt")]
+            for file, content in zip(files, ('<meta charset="utf-8">' + fragment, plain)):
+                with open(file, "w", encoding="utf-8") as f:
+                    f.write(content)
+            script = (f'set h to read (POSIX file "{files[0]}") as «class HTML»\n'
+                      f'set t to read (POSIX file "{files[1]}") as «class utf8»\n'
+                      'set the clipboard to {«class HTML»:h, «class utf8»:t}')
+            return subprocess.run(["osascript", "-"], input=script, capture_output=True, text=True).returncode == 0
     if os.name != "nt":
         return False
     user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
