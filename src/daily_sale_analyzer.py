@@ -1321,6 +1321,26 @@ def open_tracker(ui, parent, path=None, prism=None):
     link = link_box(0, "Executive", ui.CONFIG.get("tracker_link", ""), "Paste the executive tracker link")
     staff_link = link_box(1, "Employee", ui.CONFIG.get("employee_link", EMPLOYEE_LINK),
                           "Empty = use the loaded file")
+    chips = {}
+
+    def chip_for(name, grid_row, box):      # a short "Connected" line stands in for a long link that works
+        chip = ctk.CTkFrame(boxes, fg_color="transparent")
+        ctk.CTkLabel(chip, text="✓ Connected", font=("Segoe UI", 12, "bold"), text_color="#34D399").pack(side="left")
+        ctk.CTkButton(chip, text="Edit", width=56, height=24, fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR,
+                      command=lambda: connected(name, False)).pack(side="right")
+        chips[name] = (box, chip, grid_row)
+
+    def connected(name, ok):
+        box, chip, grid_row = chips[name]
+        if ok:
+            box.grid_remove()
+            chip.grid(row=grid_row, column=1, sticky="ew", pady=2)
+        else:
+            chip.grid_remove()
+            box.grid()
+
+    chip_for("Executive", 0, link)
+    chip_for("Employee", 1, staff_link)
     row = ctk.CTkFrame(source, fg_color="transparent")
     row.pack(fill="x", padx=12, pady=(0, 8))
 
@@ -1386,15 +1406,20 @@ def open_tracker(ui, parent, path=None, prism=None):
             working = busy and button is active
             button.configure(state="disabled" if busy and not working else "normal", busy=working)
         progress(busy)
+        if not busy:
+            checker.configure(text="Check links", command=check_links)
 
     def run(work, ok, failed, active=None):
         """One job at a time: extra clicks are ignored while Excel or a download is still working."""
         if state.get("busy"):
             return
         lock(True, active)
+        job = state["job"] = state.get("job", 0) + 1
 
         def then(handler):
             def finish(result):
+                if job != state["job"]:     # cancelled: ignore whatever it brings back
+                    return
                 lock(False)
                 handler(result)
             return finish
@@ -1447,7 +1472,7 @@ def open_tracker(ui, parent, path=None, prism=None):
                 loaded((path, sheets))       # a working executive link is also loaded, ready to report
             lines = []
             for name, (_, _, error) in results.items():
-                lines.append(f"✗ {name}: {error}" if error else f"✓ {name}: accessible")
+                connected(name, not error)
                 if error:
                     ui.log_message(f"Error: Tracker report: {name} link: {error}")
             say("\n".join(lines))
@@ -1460,6 +1485,12 @@ def open_tracker(ui, parent, path=None, prism=None):
             return results
 
         run(work, done, fail)
+        checker.configure(state="normal", text="Cancel check", command=cancel_check)
+
+    def cancel_check():
+        state["job"] += 1
+        lock(False)
+        say("Link check cancelled. You can browse a file or check again.")
 
     checker = ctk.CTkButton(row, text="Check links", command=check_links)
     checker.pack(side="left")
