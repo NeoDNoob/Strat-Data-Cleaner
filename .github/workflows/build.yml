@@ -3,13 +3,16 @@ name: Build Strat Data Cleaner
 on:
   push:
     branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
+      fail-fast: false          # a failed Mac job no longer cancels the Windows one
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-26-intel]
 
     steps:
     - name: Checkout Code
@@ -18,7 +21,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.15'
+        python-version: '3.13'
 
     - name: Install Dependencies
       run: |
@@ -26,31 +29,33 @@ jobs:
         pip install customtkinter pandas openpyxl pillow pyinstaller certifi
 
     - name: Build Windows Executable
-      if: matrix.os == 'windows-latest'
+      if: runner.os == 'Windows'
       run: |
         pyinstaller --noconsole --onefile --name="Strat Data Cleaner" --icon="assets/strat_data_cleaner.ico" --add-data "assets;assets" src/app.py
 
     - name: Build macOS Application
-      if: matrix.os == 'macos-latest'
+      if: runner.os == 'macOS'
       run: |
         pyinstaller --noconsole --onedir --name="Strat Data Cleaner" --icon="assets/strat_data_cleaner.ico" --add-data "assets:assets" --hidden-import certifi --collect-data certifi src/app.py
 
-    - name: Upload Build Artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: Strat-Data-Cleaner-${{ matrix.os }}
-        path: dist/
+    # lets macOS ask for permission to control Excel; editing Info.plist means the app must be signed again
+    - name: Allow Excel automation (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        APP="dist/Strat Data Cleaner.app"
+        plutil -insert NSAppleEventsUsageDescription -string "Used to take report pictures in Microsoft Excel." "$APP/Contents/Info.plist"
+        codesign --force --deep --sign - "$APP"
 
     # ---- Files that get attached to the GitHub Release (names must stay exactly like this: the app finds them by name)
     - name: Prepare release file (Windows)
-      if: matrix.os == 'windows-latest'
+      if: runner.os == 'Windows'
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Path release -Force | Out-Null
         Copy-Item "dist/Strat Data Cleaner.exe" "release/Strat-Data-Cleaner-windows.exe"
 
     - name: Prepare release file (macOS)
-      if: matrix.os == 'macos-latest'
+      if: runner.os == 'macOS'
       run: |
         mkdir -p release
         ditto -c -k --keepParent "dist/Strat Data Cleaner.app" "release/Strat-Data-Cleaner-macos.zip"
