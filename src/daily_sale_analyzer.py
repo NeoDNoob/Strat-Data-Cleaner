@@ -9,7 +9,8 @@ import json
 import multiprocessing
 import tkinter as tk
 import tkinter.font as tkfont
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import os
 import subprocess
 import sys
@@ -346,8 +347,22 @@ def _window(ui, parent, title, width, height):
     ui.ctk.CTkLabel(win, text=title, font=("Segoe UI", 16, "bold"), text_color=ui.WHITE,
                     anchor="w").pack(fill="x", padx=20, pady=(16, 0))
     ui._show_dialog_settled(win, width, height)
+    _alpha(win, 0.0)
     _dark_titlebar(win)
+
+    def fade():             # starts once the caller has finished building the window
+        if win.winfo_exists():
+            ui.animate(("dlg-fade", id(win)), ui.FADE_IN_MS, lambda t: _alpha(win, t))
+
+    win.after(30, fade)
     return win
+
+
+def _alpha(win, value):
+    try:
+        win.attributes("-alpha", value)
+    except Exception:
+        pass
 
 
 def _dark_titlebar(win):
@@ -1198,6 +1213,34 @@ def capture(path, sheet, keys):
     return [(title, f) for _, title, f in items]
 
 
+# One worker process kept ready for the Tracker Report. Reading workbooks in a thread would hold Python's lock
+# and make the animations stutter; in its own process it cannot.
+_worker_pool = {"pool": None}
+_pool_lock = threading.Lock()
+
+
+def _submit(fn, *args):
+    with _pool_lock:
+        if _worker_pool["pool"] is None:
+            _worker_pool["pool"] = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+        return _worker_pool["pool"].submit(fn, *args)
+
+
+def _heavy(fn, *args):
+    """Runs fn in the worker and waits for it. Call from a background thread only."""
+    try:
+        return _submit(fn, *args).result()
+    except BrokenProcessPool:               # the worker died: start a new one next time
+        with _pool_lock:
+            _worker_pool["pool"] = None
+        raise RuntimeError("The background worker stopped unexpectedly. Please try again.")
+
+
+def _warm():
+    """Loads openpyxl in the worker ahead of the first real job."""
+    import openpyxl  # noqa: F401
+
+
 def _background(win, work, ok, fail):
     box = {}
 
@@ -1215,7 +1258,7 @@ def _background(win, work, ok, fail):
         elif "err" in box:
             fail(box["err"])
         else:
-            win.after(150, poll)
+            win.after(50, poll)
 
     threading.Thread(target=run, daemon=True).start()
     poll()
@@ -1226,19 +1269,32 @@ EMPLOYEE_LINK = "https://enabledph-my.sharepoint.com/:x:/g/personal/admin_enable
 
 
 def open_tracker(ui, parent, path=None, prism=None):
+    old = getattr(ui, "tracker_window", None)
+    if old is not None and old.winfo_exists():      # already open: bring it forward instead of opening another
+        old.lift()
+        old.focus_force()
+        old.reuse(path, prism)
+        return
     ctk = ui.ctk
-    win = _window(ui, parent, "Tracker Report", 680, 700)
+    win = ui.tracker_window = _window(ui, parent, "Tracker Report", 680, 670)
     state = {"path": None, "sheets": {}}
-    ctk.CTkLabel(win, text="Check the links or browse a file, choose what to include, then pick a report.", font=("Segoe UI", 11),
+    ctk.CTkLabel(win, text="Load the tracker, then choose the report you need.", font=("Segoe UI", 11),
                  text_color=ui.MUTED_TEXT, anchor="w").pack(fill="x", padx=20, pady=(0, 6))
 
     def cancel(_event=None):
         go_back(win, parent)
 
     foot = ctk.CTkFrame(win, fg_color="transparent")
-    foot.pack(side="bottom", fill="x", padx=20, pady=(4, 14))
-    ctk.CTkButton(foot, text="Cancel", width=110, height=34, fg_color=ui.CANCEL_COLOR,
-                  hover_color=ui.CANCEL_HOVER, text_color=ui.WHITE, command=cancel).pack(side="right")
+    foot.pack(side="bottom", fill="x", padx=20, pady=(0, 14))
+    track = ctk.CTkFrame(foot, height=6, fg_color="transparent")   # fixed height, so nothing jumps
+    track.pack(side="top", fill="x", pady=(0, 8))
+    track.pack_propagate(False)
+    bar = ui.SmoothProgressBar(track, height=4, progress_color=ui.ACCENT_ORANGE, bg=ui.NAVY_BLUE)
+    ctk.CTkButton(foot, text="Close", width=100, height=34, fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR,
+                  text_color=ui.WHITE, command=cancel).pack(side="right", anchor="s")
+    status = ctk.CTkLabel(foot, text="", font=("Segoe UI", 11), wraplength=500, justify="left", anchor="w",
+                          text_color=ui.MUTED_TEXT)
+    status.pack(side="left", fill="x", expand=True)
     win.bind("<Escape>", cancel)
 
     def card(title):
@@ -1248,7 +1304,7 @@ def open_tracker(ui, parent, path=None, prism=None):
                      anchor="w").pack(fill="x", padx=12, pady=(8, 4))
         return box
 
-    source = card("1. Tracker file")
+    source = card("Tracker file")
     boxes = ctk.CTkFrame(source, fg_color="transparent")
     boxes.pack(fill="x", padx=12, pady=(0, 6))
     boxes.grid_columnconfigure(1, weight=1)
@@ -1266,26 +1322,84 @@ def open_tracker(ui, parent, path=None, prism=None):
     staff_link = link_box(1, "Employee", ui.CONFIG.get("employee_link", EMPLOYEE_LINK),
                           "Empty = use the loaded file")
     row = ctk.CTkFrame(source, fg_color="transparent")
-    row.pack(fill="x", padx=12, pady=(0, 10))
+    row.pack(fill="x", padx=12, pady=(0, 8))
 
-    details = card("2. Sheet and report date")
-    fields = ctk.CTkFrame(details, fg_color="transparent")
-    fields.pack(fill="x", padx=12, pady=(0, 10))
+    fields = ctk.CTkFrame(source, fg_color="transparent")
+    fields.pack(fill="x", padx=12, pady=(0, 12))
+    fields.grid_columnconfigure(0, weight=1)
+    for column, caption in enumerate(("Sheet", "Report date")):
+        ctk.CTkLabel(fields, text=caption, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, height=18,
+                     anchor="w").grid(row=0, column=column, sticky="w", padx=(0, 10))
     menu = ctk.CTkOptionMenu(fields, values=["Check links or browse first"], width=300)
     day = ctk.CTkEntry(fields, width=220)
     yesterday = datetime.date.today() - datetime.timedelta(days=1)
     day.insert(0, f"{yesterday:%B} {yesterday.day}, {yesterday.year}")
-    menu.pack(side="left")
-    day.pack(side="left", padx=(10, 0))
+    menu.grid(row=1, column=0, sticky="ew", padx=(0, 10))
+    day.grid(row=1, column=1)
 
-    status = ctk.CTkLabel(win, text="", wraplength=570, justify="left", text_color=ui.MUTED_TEXT)
+    def say(text):
+        """Shows a status message, fading it in."""
+        status.configure(text=text, text_color=ui.NAVY_BLUE)
+        ui.animate(("tracker-status", id(win)), 260,
+                   lambda t: status.configure(text_color=ui._mix(ui.NAVY_BLUE, ui.MUTED_TEXT, t)),
+                   min_ms=ui.HEAVY_FRAME_MS)
+
+    def progress(busy):
+        """A sweeping bar while working; it fills to the end, then leaves."""
+        if busy:
+            bar.configure(mode="indeterminate")
+            bar.pack(fill="x")
+            bar.start()
+            return
+        bar.stop()
+        bar.configure(mode="determinate")
+        bar.animate_to(1.0, ms=320, from_value=0.0)
+
+        def hide():
+            if win.winfo_exists() and not state.get("busy"):
+                bar.pack_forget()
+
+        win.after(500, hide)
 
     def fail(e):
-        status.configure(text=str(e))
+        say(str(e))
         ui.log_message(f"Error: Tracker report: {e}")
         if isinstance(e, NotUpdated):
             _warning(ui, win, "Update the executive file first", str(e),
                      "Update and save the executive file, then click Check links (or Browse file) again.")
+
+    def lock(busy, active=None):
+        state["busy"] = busy
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, ctk.CTkToplevel):
+                    continue
+                if isinstance(child, ctk.CTkButton) and child.cget("text") != "Close":
+                    wanted = "disabled" if busy else "normal"
+                    if child.cget("state") != wanted:
+                        child.configure(state=wanted)
+                walk(child)
+
+        walk(win)
+        for button in (go, staff, insight):
+            working = busy and button is active
+            button.configure(state="disabled" if busy and not working else "normal", busy=working)
+        progress(busy)
+
+    def run(work, ok, failed, active=None):
+        """One job at a time: extra clicks are ignored while Excel or a download is still working."""
+        if state.get("busy"):
+            return
+        lock(True, active)
+
+        def then(handler):
+            def finish(result):
+                lock(False)
+                handler(result)
+            return finish
+
+        _background(win, work, then(ok), then(failed))
 
     def fresh():                # yesterday by today's clock, even if the window stayed open overnight
         return datetime.date.today() - datetime.timedelta(days=1)
@@ -1297,24 +1411,24 @@ def open_tracker(ui, parent, path=None, prism=None):
         pick = next((n for w in wanted for n in names if state["sheets"][n].strip() == w), names[0])
         menu.configure(values=names)
         menu.set(pick)
-        status.configure(text=f"{len(names)} sheets found. Check the sheet, then generate.")
+        say(f"{len(names)} sheets found. Check the sheet, then generate.")
 
     def load(path):
         state["path"] = None
-        status.configure(text="Loading the tracker…")
-        _background(win, lambda: (path, sheet_list(path)), loaded, fail)
+        say("Loading the tracker…")
+        run(lambda: (path, _heavy(sheet_list, path)), loaded, fail)
 
     def browse():
         path = filedialog.askopenfilename(parent=win, filetypes=(("Excel", "*.xlsx *.xlsm"),))
         if path:
             load(path)
 
-    def check_links():
+    def check_links(local=None):
         urls = {"Executive": link.get().strip(), "Employee": staff_link.get().strip()}
         ui.CONFIG["tracker_link"], ui.CONFIG["employee_link"] = urls["Executive"], urls["Employee"]
         ui.save_config(ui.CONFIG)
         checker.configure(state="disabled")
-        status.configure(text="Checking both links…")
+        say("Checking both links…")
 
         def test(url):
             """(path, sheets, None) when the link gives a readable workbook, else (None, None, why not)."""
@@ -1322,13 +1436,13 @@ def open_tracker(ui, parent, path=None, prism=None):
                 return None, None, "no link pasted"
             try:
                 path = download(url)
-                return path, sheet_list(path), None
+                return path, _heavy(sheet_list, path), None
             except Exception as e:
                 return None, None, str(e)
 
         def done(results):
             checker.configure(state="normal")
-            path, sheets, _ = results["Executive"]
+            path, sheets, _ = results.pop("Local", None) or results["Executive"]
             if path:
                 loaded((path, sheets))       # a working executive link is also loaded, ready to report
             lines = []
@@ -1336,17 +1450,72 @@ def open_tracker(ui, parent, path=None, prism=None):
                 lines.append(f"✗ {name}: {error}" if error else f"✓ {name}: accessible")
                 if error:
                     ui.log_message(f"Error: Tracker report: {name} link: {error}")
-            status.configure(text="\n".join(lines))
+            say("\n".join(lines))
 
-        _background(win, lambda: {name: test(url) for name, url in urls.items()}, done, fail)
+        def work():
+            with ThreadPoolExecutor(2) as both:          # the two downloads run side by side
+                results = dict(zip(urls, both.map(test, urls.values())))
+            if local:
+                results = {"Local": (local, _heavy(sheet_list, local), None), **results}
+            return results
+
+        run(work, done, fail)
 
     checker = ctk.CTkButton(row, text="Check links", command=check_links)
     checker.pack(side="left")
     ctk.CTkButton(row, text="Browse file", fg_color=ui.SURFACE_BG, command=browse).pack(side="left", padx=8)
 
-    sections = card("3. Sections for the Executive Report")
-    grid = ctk.CTkFrame(sections, fg_color="transparent")
-    grid.pack(fill="x", padx=12, pady=(0, 8))
+    names = ("Executive", "Employee", "Daily Insight")
+    pages = {}
+
+    def show_page(name):
+        for other in pages.values():
+            other.place_forget()
+        page = pages[name]
+        page.place(relx=0.02, rely=0, y=10, relwidth=0.96, relheight=0.9)
+        ui.animate(("tracker-tab", id(win)), 180,        # the chosen page slides up into place
+                   lambda t: page.place_configure(y=10 + round(12 * (1 - t))))
+
+    tabs = ctk.CTkSegmentedButton(win, values=list(names), command=show_page, height=34,
+                                  font=("Segoe UI", 12, "bold"), fg_color=ui.CARD_BG,
+                                  unselected_color=ui.CARD_BG, unselected_hover_color=ui.SURFACE_BG,
+                                  selected_color=ui.ACCENT_ORANGE, selected_hover_color=ui.HOVER_ORANGE,
+                                  text_color=ui.WHITE)
+    tabs.pack(fill="x", padx=20, pady=(10, 6))
+    panel = ctk.CTkFrame(win, height=210, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR,
+                         corner_radius=10)
+    panel.pack(fill="x", padx=20, pady=(0, 8))
+    panel.pack_propagate(False)
+
+    def note(page, text):
+        ctk.CTkLabel(page, text=text, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, wraplength=580,
+                     justify="left", anchor="w").pack(fill="x", pady=(0, 6))
+
+    def primary(page, text, command):
+        button = ui.GradientButton(page, text=text, fg_color=ui.ACCENT_ORANGE, hover_color=ui.HOVER_ORANGE,
+                                   gradient_to=ui.ACCENT_GRADIENT_END, corner_radius=8, height=40, width=260,
+                                   command=command, bg=ui.CARD_BG)
+        button.pack(side="bottom")
+        return button
+
+    for name in names:
+        pages[name] = ctk.CTkFrame(panel, fg_color="transparent")
+
+    executive = pages["Executive"]
+    top = ctk.CTkFrame(executive, fg_color="transparent")
+    top.pack(fill="x")
+    ctk.CTkLabel(top, text="Sections to include", font=("Segoe UI", 12, "bold"),
+                 text_color=ui.SECTION_TEXT).pack(side="left")
+
+    def tick_all(value):
+        for tick in ticks.values():
+            tick.set(value)
+
+    for text, value in (("Clear all", False), ("Select all", True)):
+        ctk.CTkButton(top, text=text, width=80, height=24, fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR,
+                      command=lambda v=value: tick_all(v)).pack(side="right", padx=(6, 0))
+    grid = ctk.CTkFrame(executive, fg_color="transparent")
+    grid.pack(fill="x", pady=(6, 0))
     grid.grid_columnconfigure((0, 1), weight=1, uniform="sections")
     ticks = {}
     for i, (key, head, _) in enumerate(SECTIONS):
@@ -1355,86 +1524,84 @@ def open_tracker(ui, parent, path=None, prism=None):
             row=i % 3, column=i // 3, sticky="w", pady=3)
 
     def generate():
+        if state.get("busy"):       # the working button stays clickable so it can animate
+            return
         keys = [k for k, v in ticks.items() if v.get()]
         if not state["path"] or not keys:
-            status.configure(text="Load a tracker and tick at least one section.")
+            say("Load a tracker and tick at least one section.")
             return
         sheet, path = state["sheets"][menu.get()], state["path"]
         ui.CONFIG["tracker_sheet"] = sheet.strip()
         ui.save_config(ui.CONFIG)
-        go.configure(state="disabled")
-        status.configure(text="Excel is taking the pictures. Please don't use copy and paste until it finishes.")
+        say("Excel is taking the pictures. Please don't use copy and paste until it finishes.")
 
         def done(shots):
             go.configure(state="normal")
-            status.configure(text="Report ready. The pictures show the figures saved in the tracker.")
+            say("Report ready. The pictures show the figures saved in the tracker.")
             show_tracker(ui, win, build_message(day.get(), keys), shots)
 
         def failed(e):
             go.configure(state="normal")
             fail(e)
 
-        _background(win, lambda: (check_updated(path, fresh()), capture(path, sheet, keys))[1], done, failed)
+        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(capture, path, sheet, keys))[1], done, failed, go)
 
     def employee():
+        if state.get("busy"):
+            return
         url = staff_link.get().strip()
         if not url and not state["path"]:
-            status.configure(text="Paste the employee link, or load a file first.")
+            say("Paste the employee link, or load a file first.")
             return
         ui.CONFIG["employee_link"] = url
         ui.save_config(ui.CONFIG)
         chosen = state["sheets"][menu.get()] if state["path"] else None
         loaded_path = state["path"]
-        staff.configure(state="disabled")
-        status.configure(text="Making the employee report. Please don't use copy and paste until it finishes.")
+        say("Making the employee report. Please don't use copy and paste until it finishes.")
 
         def work():
             if not url:
-                return employee_capture(loaded_path, chosen)
+                return _heavy(employee_capture, loaded_path, chosen)
             path = download(url)                       # fresh copy of the employee file every time
-            names = list(sheet_list(path).values())
+            names = list(_heavy(sheet_list, path).values())
             month = f"{yesterday:%B} {yesterday.year}".upper()
             wanted = [chosen] if chosen else [month, ui.CONFIG.get("tracker_sheet")]
             sheet = next((n for w in wanted if w for n in names if n.strip() == w.strip()), None)
             if sheet is None:
                 raise ValueError(f"The employee file has no “{(chosen or month).strip()}” sheet.")
-            return employee_capture(path, sheet)
+            return _heavy(employee_capture, path, sheet)
 
         def done(result):
             staff.configure(state="normal")
-            status.configure(text="Employee report ready. Check it before posting.")
+            say("Employee report ready. Check it before posting.")
             show_employee(ui, win, *result)
 
         def failed(e):
             staff.configure(state="normal")
             fail(e)
 
-        _background(win, work, done, failed)
+        run(work, done, failed, staff)
 
-    actions = ctk.CTkFrame(win, fg_color="transparent")
-    actions.pack(pady=10)
-    go = _button(ui, actions, "Executive Report", generate)
-    go.pack(side="left", padx=6)
-    staff = _button(ui, actions, "Employee Report", employee)
-    staff.pack(side="left", padx=6)
-
-    prism_row = ctk.CTkFrame(win, fg_color="transparent")
+    go = primary(executive, "Generate Executive Report", generate)
+    note(pages["Employee"], "Makes the staff version from the Employee link above. If that box is empty, "
+                            "it uses the loaded file. Check the report before posting it.")
+    staff = primary(pages["Employee"], "Generate Employee Report", employee)
 
     prefill = {"path": prism}       # the PRISM file loaded in the main window, if any
 
     def use_prism(file):
         if not state["path"]:
-            status.configure(text="Load the tracker first.")
+            say("Load the tracker first.")
             return
         sheet, path = state["sheets"][menu.get()], state["path"]
-        status.configure(text="Reading the tracker…")
+        say("Reading the tracker…")
 
         def done(result):
-            status.configure(text="")
+            say("")
             note = f"Actual sellout is from the “{sheet.strip()}” tracker sheet."
             open_analyzer(ui, file, preset=(*result, note), parent=win)
 
-        _background(win, lambda: (check_updated(path, fresh()), tracker_sellout(path, sheet))[1], done, fail)
+        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(tracker_sellout, path, sheet))[1], done, fail, insight)
 
     def upload_prism():
         file = filedialog.askopenfilename(parent=win, title="Select the PRISM file",
@@ -1444,28 +1611,56 @@ def open_tracker(ui, parent, path=None, prism=None):
             show_prefill()
             use_prism(file)
 
-    chosen = ctk.CTkLabel(prism_row, text="", font=("Segoe UI", 11), text_color=ui.WHITE, wraplength=570)
-    choices = ctk.CTkFrame(prism_row, fg_color="transparent")
-    choices.pack(side="bottom")
-    ready = ctk.CTkButton(choices, text="Use this file", command=lambda: use_prism(prefill["path"]))
-    upload = ctk.CTkButton(choices, text="Upload PRISM file", command=upload_prism)
-    upload.pack(side="left", padx=4)
+    daily = pages["Daily Insight"]
+    note(daily, "Compares a PRISM export with the actual sellout in the selected tracker sheet.")
+    chosen = ctk.CTkLabel(daily, text="No PRISM file chosen yet.", font=("Segoe UI", 12), text_color=ui.WHITE,
+                          wraplength=580)
+    chosen.pack(pady=(4, 6))
+    upload = ctk.CTkButton(daily, text="Choose PRISM file", height=30, fg_color=ui.SURFACE_BG,
+                           hover_color=ui.BORDER_COLOR, command=upload_prism)
+    upload.pack()
+
+    def make_insight():
+        if state.get("busy"):
+            return
+        if prefill["path"]:
+            use_prism(prefill["path"])
+        else:
+            upload_prism()
+
+    insight = primary(daily, "Generate Daily Insight", make_insight)
 
     def show_prefill():
-        if not prefill["path"]:
-            return
-        chosen.configure(text=f"PRISM file: {os.path.basename(prefill['path'])}")
-        chosen.pack(pady=(0, 4))
-        ready.pack(side="left", padx=4, before=upload)
-        upload.configure(text="Choose another file")
+        if prefill["path"]:
+            chosen.configure(text=f"PRISM file: {os.path.basename(prefill['path'])}")
+            upload.configure(text="Choose another file")
 
     show_prefill()
-    insight = _button(ui, actions, "Daily Insight", lambda: prism_row.pack(after=actions, pady=(0, 8)))
-    insight.pack(side="left", padx=6)
-    status.pack(fill="x", padx=20)
     _dark(ui, win)
-    if path:
-        load(path)
+    tabs.set(names[0])
+    show_page(names[0])
+
+    def reuse(new_path, new_prism):
+        if new_prism:
+            prefill["path"] = new_prism
+            show_prefill()
+        if new_path and new_path != state["path"] and not state.get("busy"):
+            load(new_path)
+        elif not state["path"] and not state.get("busy"):
+            check_links()
+
+    win.reuse = reuse
+
+    def auto_check():
+        if state.get("busy"):
+            return
+        if link.get().strip() or staff_link.get().strip():
+            check_links(local=path)
+        elif path:
+            load(path)
+
+    _submit(_warm)
+    auto_check()
 
 
 def show_tracker(ui, parent, intro, shots):
