@@ -1148,6 +1148,16 @@ end writeData
 """
 
 
+def _white_background(path):
+    """Excel for Mac leaves cells with no fill see-through; the sheet shows them white."""
+    from PIL import Image
+    with Image.open(path) as source:
+        picture = source.convert("RGBA")
+    page = Image.new("RGBA", picture.size, "white")
+    page.alpha_composite(picture)
+    page.convert("RGB").save(path, "PNG")
+
+
 def run_excel_mac(job):
     from openpyxl.utils import get_column_letter
     args = [job["path"], job["sheet"], ",".join(f"{get_column_letter(c)}1" for c in job.get("hide", [])),
@@ -1160,6 +1170,8 @@ def run_excel_mac(job):
         if "-1743" in error:
             error = "Allow this app to control Microsoft Excel in System Settings > Privacy & Security > Automation."
         raise RuntimeError("Excel could not take the pictures: " + error[:300])
+    for section in job["sections"]:
+        _white_background(section["file"])
 
 
 def run_excel(job):
