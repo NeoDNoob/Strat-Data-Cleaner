@@ -652,6 +652,32 @@ def remove_customer_sale_return_pairs(df: pd.DataFrame, audit_log: list, price_c
     return df.drop(index=drop_positions).reset_index(drop=True)
 
 
+def remove_orphaned_returns(df: pd.DataFrame, audit_log: list, price_col="EXT_PRICE_W_TAX") -> pd.DataFrame:
+    """
+    Removes return lines that have no sale to belong to. Run it AFTER the sale/return pairing.
+    A leftover return is orphaned when no remaining sale line has the same customer AND the same item.
+    Partial returns (the sale is still in the file, for a different amount) are kept.
+    """
+    if price_col not in df.columns or "CUSTOMER_NAME" not in df.columns:
+        return df
+
+    df = df.reset_index(drop=True)
+    amounts = pd.to_numeric(df[price_col], errors="coerce").fillna(0).tolist()
+    item_keys, _ = _item_keys_and_qtys(df)
+    customers = df["CUSTOMER_NAME"].fillna("").astype(str).str.strip().str.upper().tolist()
+
+    sold = {(c, k) for c, k, a in zip(customers, item_keys, amounts) if a > 0}
+    orphaned = pd.Series([a < 0 and (c, k) not in sold
+                          for c, k, a in zip(customers, item_keys, amounts)], index=df.index, dtype=bool)
+    if not orphaned.any():
+        return df
+
+    block = df[orphaned].copy()
+    block["REMOVAL_REASON"] = "Orphaned Return (no matching sale)"
+    audit_log.append(block)
+    return df[~orphaned].reset_index(drop=True)
+
+
 # =========================================================
 # ASSOCIATE CLEANING
 # =========================================================
@@ -1095,6 +1121,9 @@ def process_existing_database(input_file_path: str, progress=None) -> tuple[int,
 
     say("Matching sale/return pairs…")
     df = remove_customer_sale_return_pairs(df, audit_log, "SALE_AMOUNT")
+
+    say("Removing orphaned returns…")
+    df = remove_orphaned_returns(df, audit_log, "SALE_AMOUNT")
 
     # Accessories are rolled up AFTER pairing so split baskets stay matchable line by line,
     # and leftover (genuine) returns are not swallowed into a sale.
