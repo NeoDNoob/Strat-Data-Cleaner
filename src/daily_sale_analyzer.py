@@ -1084,32 +1084,46 @@ on run argv
     set AppleScript's text item delimiters to ","
     set hideCells to text items of hideList
     set blankCells to text items of blankList
+    set bookName to do shell script "basename " & quoted form of bookPath
+    set stepName to "opening the file in Excel"
     tell application "Microsoft Excel"
         activate
         open workbook workbook file name bookPath read only true
-        set wb to active workbook
+        -- opening can take a while (large file, or a Grant File Access prompt)
+        repeat 60 times
+            if exists workbook bookName then exit repeat
+            delay 1
+        end repeat
+        if not (exists workbook bookName) then error "Excel did not open " & bookName & ". Allow file access if Excel asks."
+        set wb to workbook bookName
         try
+            set stepName to "finding the sheet " & sheetName
             set ws to worksheet sheetName of wb
+            set stepName to "showing the sheet"
             set visible of ws to sheet visible
             activate object ws
             try
                 unprotect ws password ""
             end try
+            set stepName to "hiding the money columns"
             repeat with a in hideCells
                 if (a as text) is not "" then set hidden of entire column of range (a as text) of ws to true
             end repeat
+            set stepName to "clearing the hidden note"
             repeat with a in blankCells
                 if (a as text) is not "" then clear contents (merge area of range (a as text) of ws)
             end repeat
             repeat with i from 5 to (count of argv) by 2
+                set stepName to "copying the picture of " & (item i of argv)
                 copy picture range (range (item i of argv) of ws) appearance screen format bitmap
                 delay 0.6
+                set stepName to "saving the picture of " & (item i of argv)
                 my savePicture(item (i + 1) of argv)
             end repeat
             close wb saving no
         on error errText number errNum
             close wb saving no
-            error errText number errNum
+            error "While " & stepName & ": " & errText number errNum
         end try
     end tell
 end run
