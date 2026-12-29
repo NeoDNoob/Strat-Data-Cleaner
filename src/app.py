@@ -146,7 +146,6 @@ MIN_LEFT = 520                # minimum width of the controls column in two-pane
 MIN_RIGHT = 320               # minimum width of the log column in two-pane mode
 PANE_GAP = 12
 WIDE_COLS_BREAKPOINT = 860    # controls column wide enough for 4 cleaner buttons across
-FOOTER_STACK_INNER = 800      # below this inner width the footer wraps to two rows
 MAIN_PADX = 25
 MAIN_PADY = 18
 MAIN_PADY_COMPACT = 10
@@ -156,7 +155,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.22.46"
+APP_VERSION = "v3.22.47"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -2642,7 +2641,7 @@ def refresh_steps():
     if not has_file:
         states, hint, hint_color = ("active", "todo", "todo"), "Select a file first to unlock", MUTED_TEXT
     elif busy:
-        states, hint, hint_color = ("done", "active", "todo"), "Press Esc to cancel", INFO_COLOR
+        states, hint, hint_color = ("done", "active", "todo"), "Working…", INFO_COLOR
     elif finished:
         states, hint, hint_color = ("done", "done", "active"), "See results below", SUCCESS_COLOR
     else:
@@ -3336,6 +3335,122 @@ def notify_done(kind, elapsed):
         pass
 
 
+def show_run_summary(rows_in, rows_out, stats, warnings):
+    """A short card under the result buttons, so nobody has to read the log to know what changed."""
+    stats = stats or {}
+    lines = [f"Rows in {int(rows_in):,}  →  out {int(rows_out):,}" if rows_in is not None else f"Rows cleaned: {int(rows_out):,}"]
+    lines += [f"• {label}: {count:,}" for label, count in stats.get("removed", [])]
+    if stats.get("unmapped_stores"):
+        lines.append(f"⚠ Unrecognized stores: {len(stats['unmapped_stores'])}")
+    if warnings:
+        lines.append(f"⚠ {warnings} warning(s), details in the Activity Log")
+    summary_card.configure(text="\n".join(lines))
+    summary_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    schedule_layout()
+
+
+def hide_run_summary():
+    summary_card.grid_forget()
+
+
+def recommend_cleaner(modules=()):
+    """Stars the one cleaner to use: the last one used if it fits this file, or the only one that fits."""
+    fits = [c for c in CLEANERS if not c.get("two_file") and c["module"] in modules
+            and c["module"] != "daily_sale_analyzer"]
+    pick = next((c for c in fits if c["module"] == CONFIG.get("last_cleaner")), fits[0] if len(fits) == 1 else None)
+    for c in CLEANERS:
+        c["btn"].set_keycap("★" if c is pick else "")
+    if pick:
+        log_message(f"Recommended cleaner (★): {pick['label']}")
+
+
+def remember_recent(paths):
+    recent = [list(paths)] + [p for p in CONFIG.get("recent_files", []) if p != list(paths)]
+    CONFIG["recent_files"] = recent[:5]
+    refresh_recent()
+
+
+def _recent_names():
+    return [f"{i}. {Path(p[0]).name}" + (" (+1)" if len(p) > 1 else "")
+            for i, p in enumerate(CONFIG.get("recent_files", []), 1)]
+
+
+def refresh_recent():
+    names = _recent_names()
+    recent_menu.configure(values=names or ["No recent files yet"])
+    recent_menu.set("Recent files")
+
+
+def open_recent(choice):
+    recent_menu.set("Recent files")
+    if choice not in _recent_names() or getattr(app, "is_processing", False):
+        return
+    paths = CONFIG["recent_files"][_recent_names().index(choice)]
+    if all(os.path.exists(p) for p in paths):
+        process_selected_file(paths)
+    else:
+        log_message("Warning: that recent file was moved or deleted.")
+
+
+DROP_EXTENSIONS = (".xlsx", ".xlsm", ".xls", ".csv", ".txt")
+
+
+def enable_file_drop():
+    """Lets files be dropped anywhere on the main window. Without tkinterdnd2 the app works as before."""
+    try:
+        from tkinterdnd2 import TkinterDnD, DND_FILES
+        TkinterDnD._require(app)
+    except Exception as e:
+        log_message(f"Drag and drop is unavailable ({e}). Use Browse File instead.")
+        return False
+
+    try:
+        # ONE target for the whole window: Windows passes a drop over any child up to it. Registering every
+        # widget left some labels painted as white boxes.
+        main_frame.drop_target_register(DND_FILES)
+        main_frame.dnd_bind("<<DropEnter>>", _drag_enter)
+        main_frame.dnd_bind("<<DropLeave>>", _drag_leave)
+        main_frame.dnd_bind("<<Drop>>", _drop_files)
+    except Exception as e:
+        log_message(f"Drag and drop could not be set up ({e}). Use Browse File instead.")
+        return False
+    return True
+
+
+def _drag_highlight(on):
+    upload_card.configure(border_color=HOVER_ORANGE if on else
+                          FILE_LOADED_BORDER if getattr(app, "selected_path", None) else BORDER_COLOR,
+                          border_width=2 if on else 1)
+
+
+def _drag_enter(event):
+    _drag_highlight(True)
+    return event.action
+
+
+def _drag_leave(event):
+    _drag_highlight(False)
+    return event.action
+
+
+def _drop_files(event):
+    _drag_highlight(False)
+    paths = list(app.tk.splitlist(event.data))      # handles spaces and braces in file names
+    app.after(10, load_dropped_files, paths)        # answer Explorer first, then do the work
+    return event.action
+
+
+def load_dropped_files(paths):
+    if getattr(app, "is_processing", False) or getattr(app, "_dialog_open", False):
+        log_message("Warning: finish or close the current task before dropping a file.")
+    elif not 1 <= len(paths) <= 2:
+        log_message("Warning: drop one file, or two for the Meta Ads Cleaner. Nothing was loaded.")
+    elif not all(os.path.isfile(p) and p.lower().endswith(DROP_EXTENSIONS) for p in paths):
+        log_message("Warning: only Excel, CSV or text files can be dropped. Nothing was loaded.")
+    else:
+        process_selected_file(paths)
+
+
 def log_run_summary(stats):
     """Logs what the cleaner did and returns how many warnings it raised."""
     if not stats:
@@ -3443,6 +3558,8 @@ def _report_success(row_count, elapsed_seconds, base_text, stats):
     else:
         log_message(f"Success! Cleaned {int(row_count):,} rows in {duration_str}.")
     warn_count = log_run_summary(stats)
+    show_run_summary(_ri if _ro is not None else None, _ro if _ri is not None and _ro is not None else row_count,
+                     stats, warn_count)
     _log_slowest_steps(time.time())
     if warn_count:
         set_banner(f"Completed with {warn_count} warning(s) — see the Activity Log.", WARNING_COLOR)
@@ -3909,6 +4026,7 @@ def _apply_file_check(paths, kinds, modules=None):
             else:
                 set_banner("Columns checked — every cleaner fits this file. Choose one in step 2.", MUTED_TEXT)
         set_cleaners_enabled(True, stagger=True)
+        recommend_cleaner(mods or ())
         refresh_steps()
         schedule_layout()
         return
@@ -3942,6 +4060,9 @@ def process_selected_file(filenames):
     _show_files(paths, tag="checking the two files…" if len(paths) == 2 else None, count=len(paths) == 1)
     _refresh_upload_border()
     app.run_done = False
+    hide_run_summary()
+    recommend_cleaner()
+    remember_recent(paths)
     clear_btn.grid(row=0, column=2, padx=(5, 15))
     _close_preview()
     _reset_cancel_slot()
@@ -4000,6 +4121,8 @@ def clear_file():
     app._check_token = None
     app._info_token = None
     app.run_done = False
+    hide_run_summary()
+    recommend_cleaner()
     set_clamped_text(file_label, "file", FILE_PLACEHOLDER, 11, 2, text_color=MUTED_TEXT)
     clear_btn.grid_forget()
     preview_btn.grid_forget()
@@ -5088,6 +5211,9 @@ def start_cleaner(c):
     name = Path(app.selected_path).name
     if extra:
         name = f"{name}” + “{Path(extra).name}"
+    hide_run_summary()
+    CONFIG["last_cleaner"] = c["module"]
+    save_config(CONFIG)
     options = options_label = None
     is_bm = c["module"] == "brand_model_cleaner"
     force = False
@@ -5217,7 +5343,7 @@ class LoadingSplash(tk.Toplevel):
 # ======================================================================
 # Main App Initialization
 # ======================================================================
-FILE_PLACEHOLDER = "Click here to choose an Excel or CSV file  (Ctrl+O)\nMeta Ads? Ctrl+click two files: Meta Ads + retail"
+FILE_PLACEHOLDER = "Click here to choose an Excel or CSV file\nMeta Ads? Ctrl+click two files: Meta Ads + retail"
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
@@ -5475,8 +5601,6 @@ if __name__ == "__main__":
     ]
     for _c in CLEANERS:
         _c["btn"].configure(command=lambda c=_c: start_cleaner(c))
-    for _i, _c in enumerate(CLEANERS):
-        _c["btn"].set_keycap(str(_i + 1))      # the number-key shortcut, shown on the button itself
 
     _enable_cleaner(pending_btn, CLEANERS[-1])      # usable from the start, no file needed
 
@@ -5560,6 +5684,12 @@ if __name__ == "__main__":
                                      command=open_destination_folder, bg=NAVY_BLUE)
     open_folder_btn.grid(row=0, column=1, sticky="ew", padx=(px(6), 0))
 
+    summary_card = ctk.CTkLabel(open_output_btn.master, text="", font=("Segoe UI", 11), text_color=WHITE, fg_color=CARD_BG,
+                                corner_radius=8, justify="left", anchor="w", padx=12, pady=8)
+    recent_menu = ctk.CTkOptionMenu(upload_card.master, height=24, font=("Segoe UI", 10), fg_color=SURFACE_BG,
+                                    button_color=SURFACE_BG, button_hover_color=BORDER_COLOR, command=open_recent)
+    recent_menu.pack(fill="x", pady=(0, 8), after=upload_card)
+    refresh_recent()
     # Session history sits immediately below the review-results controls and has a fixed three-row viewport.
     stats_card = ctk.CTkFrame(left_col, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER_COLOR)
     stats_card.pack(fill="x", pady=(0, 0))
@@ -5653,7 +5783,7 @@ if __name__ == "__main__":
     log_filter.set("All")
     log_filter.pack(side="left")
 
-    log_search = ctk.CTkEntry(log_tools, placeholder_text="Search log…  (Ctrl+F)", height=24, width=90, corner_radius=6,
+    log_search = ctk.CTkEntry(log_tools, placeholder_text="Search log…", height=24, width=90, corner_radius=6,
                               font=("Segoe UI", 10), fg_color=SURFACE_BG, border_color=BORDER_COLOR, border_width=1,
                               text_color=WHITE, placeholder_text_color=MUTED_TEXT)
     log_search.pack(side="left", fill="x", expand=True, padx=(8, 0))
@@ -5691,12 +5821,9 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     footer_frame.grid_columnconfigure(1, weight=1)
     footer_left = ctk.CTkFrame(footer_frame, fg_color="transparent")
-    footer_label = ctk.CTkLabel(footer_left, text=f"STRAT DATA CLEANER  •  {APP_VERSION}", font=("Segoe UI", 10, "bold"), text_color=MUTED_TEXT)
+    footer_label = ctk.CTkLabel(footer_left, text=f"STRAT DATA CLEANER  •  {APP_VERSION}", font=("Segoe UI", 10, "bold"), text_color=MUTED_TEXT,
+                                fg_color=NAVY_BLUE)
     footer_label.pack(side="left")
-    footer_hint = ctk.CTkLabel(footer_frame, text=f"Ctrl+O  Browse    ·    1–{len(CLEANERS)}  Run cleaner    ·    Esc  Cancel    ·    Ctrl+L  Clear log",
-                               font=("Segoe UI", 10), text_color=MUTED_TEXT)
-    footer_credit = ctk.CTkLabel(footer_frame, text=f"Retail Strategy Division · Data Analytics · {CURRENT_YEAR}", font=("Segoe UI", 10),
-                                 text_color=MUTED_TEXT)
 
     # ------------------------------------------------------------------
     # Update check / one-click update. Background threads -> queues -> polled on the UI thread (Tk is not thread-safe)
@@ -5986,7 +6113,7 @@ if __name__ == "__main__":
     # Responsive layout engine
     # ======================================================================
     _splash_step("Laying out…", 0.88)
-    _layout = {"mode": None, "cols": None, "stacked_footer": None, "wrap": {}, "compact": False,
+    _layout = {"mode": None, "cols": None, "wrap": {}, "compact": False,
                "main_pady": MAIN_PADY, "auto_compact": True, "dual_w": None,
                "scale": None, "settle_until": 0.0, "scale_job": None}
     _resize_job = None
@@ -6063,7 +6190,7 @@ if __name__ == "__main__":
         upload_btn.set_height(38 if compact else 42)
         upload_btn.grid_configure(pady=px(8 if compact else 14))
         status_box.configure(height=LOG_MIN_HEIGHT_COMPACT if compact else LOG_MIN_HEIGHT)
-        place_footer(_layout["stacked_footer"], force=True)
+        place_footer()
 
     def place_panes(mode):
         """Single column (log underneath) or two panes (controls left, log right)."""
@@ -6087,31 +6214,11 @@ if __name__ == "__main__":
             main_frame.grid_rowconfigure(2, weight=1, minsize=px(LOG_ROW_MIN))
             left_col.grid(row=1, column=0, columnspan=2, sticky="new", padx=0, pady=(0, 12))
             log_col.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=0, pady=(0, 0))
-        place_footer(_layout["stacked_footer"], force=True)
+        place_footer()
 
-    def _footer_overflows(inner_u):
-        """True when label + update button + shortcut hint + credit do not fit in one row."""
-        try:
-            need = footer_left.winfo_reqwidth() + footer_hint.winfo_reqwidth() + footer_credit.winfo_reqwidth()
-            return need + px(28) > inner_u * widget_scale(app)
-        except Exception:
-            return False
-
-    def place_footer(stacked, force=False):
-        """Footer in one row when there is room, otherwise the shortcut hint drops to a second row."""
-        if stacked is None:
-            stacked = False
-        if _layout["stacked_footer"] == stacked and not force and footer_frame.winfo_manager():
-            return
-        _layout["stacked_footer"] = stacked
-        top_pad = 3 if _layout["compact"] else 6
-        footer_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(top_pad, 0))
+    def place_footer():
+        footer_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(3 if _layout["compact"] else 6, 0))
         footer_left.grid(row=0, column=0, sticky="w")
-        footer_credit.grid(row=0, column=2, sticky="e")
-        if stacked:
-            footer_hint.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
-        else:
-            footer_hint.grid(row=0, column=1, columnspan=1, sticky="", pady=(0, 0))
 
     def _need_height_u():
         """Height (unscaled) the content needs in order to show everything."""
@@ -6147,7 +6254,7 @@ if __name__ == "__main__":
                        padx=px(5), pady=(0, px(8 if r < last_row else 0)))
 
         # 3) Footer
-        place_footer(inner_u < FOOTER_STACK_INNER or _footer_overflows(inner_u))
+        place_footer()
 
         # 4) Wrap text to the room that is actually available (never shrink the text itself)
         _set_wrap(file_label, "file", col_w - 234 - 24)
@@ -6207,6 +6314,11 @@ if __name__ == "__main__":
             pass
 
     # ======================================================================
+    if enable_file_drop():
+        FILE_PLACEHOLDER = "Click or drop a file here\nMeta Ads? Select or drop both files together"
+        if not getattr(app, "selected_path", None):
+            set_clamped_text(file_label, "file", FILE_PLACEHOLDER, 11, 2, text_color=MUTED_TEXT)
+
     # Keyboard shortcuts + close handling
     # ======================================================================
     app.bind("<Control-o>", upload_file)
