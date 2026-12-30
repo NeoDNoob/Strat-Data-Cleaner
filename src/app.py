@@ -155,7 +155,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.22.48"
+APP_VERSION = "v3.22.49"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -5898,6 +5898,9 @@ if __name__ == "__main__":
             save_config(cfg)
         latest_txt = _latest_txt(info)
         if result["status"] == "newer":
+            if info == _update["info"]:           # already announced: don't log it again every 5 minutes
+                _auto_update()
+                return
             _update["info"] = info
             update_btn.set_rest("available", f"⬆  Update to {latest_txt}" if (can_self_update() and info.get("asset"))
                                 else f"⬆  Update available: {latest_txt}")
@@ -5939,11 +5942,11 @@ if __name__ == "__main__":
             return
         on_update_click(auto=True)
 
-    def _check_hourly():                  # for apps that are left open all day
+    def _check_periodically():            # for apps that are left open all day
         start_update_check()
-        app.after(3_600_000, _check_hourly)
+        app.after(300_000, _check_periodically)     # every 5 minutes
 
-    app.after(3_600_000, _check_hourly)
+    app.after(300_000, _check_periodically)
 
     def start_update_check(event=None, manual=False):
         if _update["busy"] or _update["updating"]:
@@ -5953,7 +5956,7 @@ if __name__ == "__main__":
         if manual:
             update_btn.set_state("checking")
             log_message("Checking for updates...")
-        threading.Thread(target=lambda: _update["q"].put(check_for_update(force=manual)), daemon=True).start()
+        threading.Thread(target=lambda: _update["q"].put(check_for_update(force=True)), daemon=True).start()
         app.after(300, _poll_update)
 
     def on_update_btn():
