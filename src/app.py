@@ -155,7 +155,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.22.50"
+APP_VERSION = "v3.22.51"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1926,6 +1926,31 @@ def _relaunch_mac(target=None):
 ROLLBACK_DIR = Path.home() / "StratDataCleaner_previous"    # one saved copy of the version before the last update
 
 
+def find_older_release():
+    """(asset, "vX.Y.Z") of the newest published release older than this app, or None. Raises when offline."""
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=30"
+    try:
+        req = urllib.request.Request(url, headers={**_UA, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT_S, context=_ssl_context()) as resp:
+            releases = json.load(resp)
+    except Exception:
+        if sys.platform == "win32":
+            raise
+        releases = _fetch_json_with_curl(url)
+    current, best = _parse_version(APP_VERSION), None
+    for rel in releases:
+        version = _parse_version(rel.get("tag_name") or "")
+        asset = _pick_asset(rel.get("assets") or [])
+        if rel.get("draft") or rel.get("prerelease") or version is None or asset is None or version >= current:
+            continue
+        if best is None or version > best[0]:
+            digest = asset.get("digest") or ""
+            best = (version, rel["tag_name"], {
+                "name": asset["name"], "url": asset["browser_download_url"], "size": int(asset.get("size") or 0),
+                "sha256": digest[7:] if digest.startswith("sha256:") else ""})
+    return None if best is None else (best[2], best[1])
+
+
 def previous_backup():
     """(path, version) of the saved earlier version, or None when there is nothing to go back to."""
     pattern = "previous-*.zip" if sys.platform == "darwin" else "previous-*.exe"
@@ -3008,6 +3033,7 @@ def _finish_common():
     _safe(upload_btn.configure, state="normal")
     # cancel_btn is a plain CTkButton: it has no hover_pulse / busy options (those are GradientButton-only)
     _safe(cancel_btn.configure, state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED)
+    _safe(cancel_btn.grid_remove)
     _safe(_reset_cancel_slot)
     if getattr(app, "selected_path", None):
         _safe(clear_btn.configure, state="normal")
@@ -3070,6 +3096,7 @@ def run_cleaner_process(cleaner_ref, button, base_text, default_color, hover_col
     clear_btn.configure(state="disabled")
     _reset_cancel_slot()
     cancel_btn.configure(state="normal", fg_color=CANCEL_COLOR, hover_color=CANCEL_HOVER)
+    cancel_btn.grid()
     set_banner(f"Starting {base_text}...", INFO_COLOR)
     set_progress("running")
     set_title(f"Running {base_text}…")
@@ -3196,48 +3223,54 @@ def _render_history():
         t.insert("end", "No runs yet — finished runs will be listed here.", "muted")
     else:
         scale = widget_scale(t)
-        font = tkfont.Font(root=app, family="Segoe UI", size=-int(round(11 * scale)))
-        widest = 0
-        for i, e in enumerate(app.history):
+        font = tkfont.Font(root=app, family="Segoe UI", size=-int(round(12 * scale)))
+        rows = []                                   # (entry, left 1, right 1, left 2, right 2)
+        for e in app.history:
+            done = e["status"] in ("ok", "warn")
+            facts = [e["time"]]
+            if done:
+                facts += [short_duration(e["elapsed"]), f"{int(e['rows'] or 0):,} rows"]
+            second = (e.get("output_name") or "(output name unavailable)") if done else \
+                     ("Failed, see the Activity Log" if e["status"] == "err" else "Cancelled")
+            link = "Show in folder ›" if done and e.get("output") else ""
+            rows.append((e, e["cleaner"], "  ·  ".join(facts), "      " + second, link))
+        widest = max(font.measure(left + right) + int(48 * scale)
+                     for row in rows for left, right in (("⚠  " + row[1], row[2]), row[3:]))
+        # left text at the left edge, right text against the right edge (further out only if a line is too long)
+        t.configure(tabs=(max(t.winfo_width() - int(8 * scale), widest), "right"))
+        for i, (e, cleaner, facts, second, link) in enumerate(rows):
             icon, status_tag = _HIST_ICONS[e["status"]]
-            clickable = e["status"] in ("ok", "warn") and bool(e.get("output"))
-            if clickable:
+            row_start = t.index("end-1c")
+            t.insert("end", icon + "  ", status_tag)
+            t.insert("end", cleaner, "rest")
+            t.insert("end", "\t" + facts + "\n", "muted")
+            t.insert("end", second, "muted")
+            if link:
                 tag_name = f"hist{i}"
                 t.tag_configure(tag_name, underline=False)
                 t.tag_bind(tag_name, "<Button-1>", lambda ev, p=e["output"]: _open_history_file(p))
                 t.tag_bind(tag_name, "<Enter>", lambda ev, n=tag_name: _hist_hover(n, True))
                 t.tag_bind(tag_name, "<Leave>", lambda ev, n=tag_name: _hist_hover(n, False))
-            else:
-                tag_name = None
-
-            if e["status"] in ("ok", "warn"):
-                details = "  ·  ".join((e["time"], short_duration(e["elapsed"]),
-                                        f"{int(e['rows'] or 0):,} rows", e["cleaner"],
-                                        e.get("output_name") or "(output name unavailable)"))
-            elif e["status"] == "err":
-                details = "  ·  ".join((e["time"], "failed", e["cleaner"]))
-            else:
-                details = "  ·  ".join((e["time"], "cancelled", e["cleaner"]))
-            widest = max(widest, font.measure(icon + "  " + details))
-            row_start = t.index("end-1c")
-            t.insert("end", icon + "  ", status_tag)
-            t.insert("end", details, "rest")
-            if tag_name:
+                t.insert("end", "\t" + link, "link")
                 t.tag_add(tag_name, row_start, "end-1c")
-            if i < len(app.history) - 1:
+            if i < len(rows) - 1:
                 t.insert("end", "\n")
 
     t.configure(state="disabled")
-    if len(app.history) > 3:
-        hist_scroll.grid()
-    else:
-        hist_scroll.grid_remove()
     if app.history and t.winfo_width() > 1 and widest > t.winfo_width() - 4:
         hist_xscroll.grid()
     else:
         hist_xscroll.grid_remove()
     t.yview_moveto(0)
     t.xview_moveto(0)
+
+    def sync_scrollbar():          # re-check once Tk has laid the text out: shown only if something is hidden
+        if t.yview() == (0.0, 1.0):
+            hist_scroll.grid_remove()
+        else:
+            hist_scroll.grid()
+
+    app.after(50, sync_scrollbar)
 
 
 def add_history(status, file_name, cleaner, rows=None, elapsed=None, warns=0, output=None):
@@ -3558,15 +3591,12 @@ def _report_success(row_count, elapsed_seconds, base_text, stats):
     else:
         log_message(f"Success! Cleaned {int(row_count):,} rows in {duration_str}.")
     warn_count = log_run_summary(stats)
-    show_run_summary(_ri if _ro is not None else None, _ro if _ri is not None and _ro is not None else row_count,
-                     stats, warn_count)
     _log_slowest_steps(time.time())
     if warn_count:
         set_banner(f"Completed with {warn_count} warning(s) — see the Activity Log.", WARNING_COLOR)
     else:
         set_banner("Completed", SUCCESS_COLOR)
     _record_stage_count(base_text, _stage_n)
-    _show_result_chips(row_count, elapsed_seconds, stats)
     set_title("Completed")
     update_stats(row_count, elapsed_seconds)
     record_timing(base_text, getattr(app, "current_size_mb", None), elapsed_seconds)
@@ -3659,6 +3689,7 @@ def _reset_cancel_slot():
         cancel_btn.configure(text="Cancel", command=request_cancel)
         if not getattr(app, "is_processing", False):
             cancel_btn.configure(state="disabled", fg_color=OPEN_BTN_DISABLED, hover_color=OPEN_BTN_DISABLED)
+            cancel_btn.grid_remove()
     except Exception:
         pass
 
@@ -3681,6 +3712,7 @@ def _store_last_error(tb_text, cleaner_label, plain):
 
 def _show_copy_error_slot():
     try:
+        cancel_btn.grid()
         cancel_btn.configure(text="Copy error", command=copy_last_error, state="normal",
                              fg_color=SURFACE_BG, hover_color="#334155")
     except Exception:
@@ -5641,6 +5673,8 @@ if __name__ == "__main__":
                                hover_color=CANCEL_HOVER, text_color=WHITE, corner_radius=7, height=32, width=92,
                                state="disabled", command=request_cancel)
     cancel_btn.grid(row=0, column=1, padx=12, pady=(8, 2))
+    operation_card.grid_rowconfigure(0, minsize=px(42, operation_card))   # same height with or without Cancel
+    cancel_btn.grid_remove()
 
     progress = SmoothProgressBar(operation_card, height=4, fg_color=SURFACE_BG, progress_color=INFO_COLOR,
                                  bg=CARD_BG, mode="determinate")
@@ -5692,24 +5726,34 @@ if __name__ == "__main__":
     refresh_recent()
     # Session history sits immediately below the review-results controls and has a fixed three-row viewport.
     stats_card = ctk.CTkFrame(left_col, fg_color=CARD_BG, corner_radius=10, border_width=1, border_color=BORDER_COLOR)
-    stats_card.pack(fill="x", pady=(0, 0))
+    stats_card.pack(fill="both", expand=True)
 
     hist_head = ctk.CTkFrame(stats_card, fg_color="transparent")
     hist_head.pack(fill="x", padx=12, pady=(7, 2))
-    ctk.CTkLabel(hist_head, text="THIS SESSION", font=("Segoe UI", 9, "bold"), text_color=MUTED_TEXT).pack(side="left")
+    ctk.CTkLabel(hist_head, text="RUN HISTORY AND OUTPUT FILES", font=("Segoe UI", 9, "bold"), text_color=MUTED_TEXT).pack(side="left")
     session_summary = ctk.CTkLabel(hist_head, text="No files cleaned yet", font=("Segoe UI", 10, "bold"),
                                    text_color=INFO_COLOR, anchor="e")
     session_summary.pack(side="right")
 
     hist_body = ctk.CTkFrame(stats_card, fg_color="transparent")
-    hist_body.pack(fill="x", padx=12, pady=(0, 7))
+    hist_body.pack(fill="both", expand=True, padx=12, pady=(0, 7))
+    hist_body.grid_rowconfigure(0, weight=1)
     hist_body.grid_columnconfigure(0, weight=1)
-    hist_text = tk.Text(hist_body, height=3, bg=CARD_BG, fg=LOG_TEXT, bd=0, highlightthickness=0, wrap="none",
-                        cursor="arrow", font=("Segoe UI", -px(11)), padx=0, pady=1, takefocus=0, state="disabled")
-    hist_text.grid(row=0, column=0, sticky="ew")
+    hist_text = tk.Text(hist_body, height=4, bg=CARD_BG, fg=LOG_TEXT, bd=0, highlightthickness=0, wrap="none",
+                        cursor="arrow", font=("Segoe UI", -px(12)), spacing1=px(2), spacing3=px(2), padx=0, pady=1, takefocus=0, state="disabled")
+    hist_text.grid(row=0, column=0, sticky="nsew")
     hist_scroll = ctk.CTkScrollbar(hist_body, orientation="vertical", command=hist_text.yview, width=12, height=10)
     hist_scroll.grid(row=0, column=1, sticky="ns", padx=(px(5, hist_body), 0))
-    hist_text.configure(yscrollcommand=hist_scroll.set)
+    
+    def _on_yscroll(first, last):
+        """The scrollbar shows only when there is more than fits."""
+        hist_scroll.set(first, last)
+        if float(first) > 0 or float(last) < 1:
+            hist_scroll.grid()
+        else:
+            hist_scroll.grid_remove()
+
+    hist_text.configure(yscrollcommand=_on_yscroll)
     hist_xscroll = ctk.CTkScrollbar(hist_body, orientation="horizontal", command=hist_text.xview, width=10, height=12)
     hist_xscroll.grid(row=1, column=0, sticky="ew")
     hist_body.grid_rowconfigure(1, minsize=px(12, hist_body))   # reserved, so the card never changes height
@@ -5738,6 +5782,7 @@ if __name__ == "__main__":
     hist_text.tag_configure("cancel", foreground=MUTED_TEXT)
     hist_text.tag_configure("muted", foreground=MUTED_TEXT)
     hist_text.tag_configure("rest", foreground=LOG_TEXT)
+    hist_text.tag_configure("link", foreground=INFO_COLOR)
     _render_history()
 
     # ------------------------------------------------------------------
@@ -5836,30 +5881,79 @@ if __name__ == "__main__":
     def _latest_txt(info):
         return "v" + ".".join(str(n) for n in info["version"])
 
-    def on_rollback():
+    def _older_backup():
         found = previous_backup()
-        if not found or _update["updating"]:
+        if found and (_parse_version(found[1]) or ()) < _parse_version(APP_VERSION):
+            return found
+        return None
+
+    def on_rollback():
+        if _update["updating"]:
             return
         if getattr(app, "is_processing", False):
             log_message("Finish or cancel the current job before rolling back.")
             return
-        backup, version = found
+        found = _older_backup()
+        version = found[1] if found else "the previous version"
         if not custom_askyesno("Roll back", f"Go back from {APP_VERSION} to {version}?\n\nThe app will close and "
                                f"reopen. {APP_VERSION} will not be installed automatically again.",
                                allow_remember=False):
             return
         _update["updating"] = True
+        if found:
+            _finish_rollback(found[0])
+            return
+        log_message("Downloading the previous version...")
+        results = _queue.Queue()
+
+        def worker():                       # no saved copy on this computer: get the release itself
+            try:
+                older = find_older_release()
+                if older is None:
+                    raise RuntimeError("GitHub has no older release for this computer")
+                if sys.platform == "darwin":
+                    target = _mac_install_target()
+                    dest = target.with_name("." + target.stem + "-update") / older[0]["name"]
+                else:
+                    target, dest = None, Path(sys.executable + ".new")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                download_update(older[0], dest, None)
+                results.put((None, dest, target))
+            except Exception as e:
+                results.put((e, None, None))
+
+        def poll():
+            try:
+                error, dest, target = results.get_nowait()
+            except _queue.Empty:
+                app.after(300, poll)
+                return
+            if error:
+                _rollback_failed(error)
+            else:
+                _finish_rollback(dest, target, downloaded=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+        app.after(300, poll)
+
+    def _rollback_failed(error):
+        _update["updating"] = False
+        update_trace(f"rollback: FAILED ({error!r})")
+        log_message(f"Error: could not roll back ({error}).")
+
+    def _finish_rollback(source, target=None, downloaded=False):
         # saved first: the restored version must already know not to reinstall this one
         CONFIG["skip_version"] = list(_parse_version(APP_VERSION))
         save_config(CONFIG)
         try:
-            target = restore_previous_version(backup)
+            if downloaded:
+                install_downloaded_update(source)
+            else:
+                target = restore_previous_version(source)
         except Exception as e:
-            _update["updating"] = False
             CONFIG.pop("skip_version", None)
             save_config(CONFIG)
-            update_trace(f"rollback: FAILED ({e!r})")
-            log_message(f"Error: could not roll back ({e}).")
+            _rollback_failed(e)
             return
         try:
             relaunch_app(target)
@@ -5868,10 +5962,11 @@ if __name__ == "__main__":
             return
         app.after(400, on_close)
 
-    if can_self_update() and previous_backup():
-        ctk.CTkButton(footer_left, text=f"↩  Roll back to {previous_backup()[1]}", font=("Segoe UI", 10, "bold"),
-                      fg_color=SURFACE_BG, hover_color="#334155", text_color=WHITE, corner_radius=6, height=22,
-                      width=130, command=on_rollback).pack(side="left", padx=(px(8), 0))
+    if can_self_update():
+        saved = _older_backup()
+        ctk.CTkButton(footer_left, text=f"↩  Roll back to {saved[1]}" if saved else "↩  Roll back",
+                      font=("Segoe UI", 10, "bold"), fg_color=SURFACE_BG, hover_color="#334155", text_color=WHITE,
+                      corner_radius=6, height=22, width=130, command=on_rollback).pack(side="left", padx=(px(8), 0))
 
     def _poll_update(tries=0):
         try:
@@ -5930,7 +6025,7 @@ if __name__ == "__main__":
         info = _update["info"]
         if not info or _update["updating"] or _update.get("waiting") or not _can_auto(info):
             return
-        in_use = (getattr(app, "is_processing", False) or getattr(app, "selected_path", None)
+        in_use = (getattr(app, "is_processing", False)
                   or any(isinstance(w, tk.Toplevel) and w.winfo_viewable() for w in app.winfo_children()))
         if in_use:                       # look again in a minute
             _update["waiting"] = True
