@@ -1406,7 +1406,7 @@ def open_tracker(ui, parent, path=None, prism=None):
 
     def chip_for(name, grid_row, box):      # a short "Connected" line stands in for a long link that works
         chip = ctk.CTkFrame(boxes, fg_color="transparent")
-        ctk.CTkLabel(chip, text="✓ Connected", font=("Segoe UI", 12, "bold"), text_color="#34D399").pack(side="left")
+        ctk.CTkLabel(chip, text="CONNECTED", font=("Segoe UI", 12, "bold"), text_color="#34D399").pack(side="left")
         ctk.CTkButton(chip, text="Edit", width=56, height=24, fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR,
                       command=lambda: connected(name, False)).pack(side="right")
         chips[name] = (box, chip, grid_row)
