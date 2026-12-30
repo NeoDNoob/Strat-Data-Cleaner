@@ -334,7 +334,7 @@ def paste_values(clip, stores, start):
     return out
 
 
-def _window(ui, parent, title, width, height):
+def _window(ui, parent, title, width, height, subtitle=""):
     win = ui.ctk.CTkToplevel(parent)
     win.withdraw()
     win.title(title)
@@ -345,17 +345,45 @@ def _window(ui, parent, title, width, height):
     except Exception:
         pass
     ui.ctk.CTkLabel(win, text=title, font=("Segoe UI", 16, "bold"), text_color=ui.WHITE,
-                    anchor="w").pack(fill="x", padx=20, pady=(16, 0))
+                    anchor="w").pack(fill="x", padx=20, pady=(14, 0))
+    if subtitle:
+        ui.ctk.CTkLabel(win, text=subtitle, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, height=18,
+                        anchor="w").pack(fill="x", padx=20)
+    ui.ctk.CTkFrame(win, height=8, fg_color="transparent").pack()
     ui._show_dialog_settled(win, width, height)
-    _alpha(win, 0.0)
-    _dark_titlebar(win)
-
-    def fade():             # starts once the caller has finished building the window
-        if win.winfo_exists():
-            ui.animate(("dlg-fade", id(win)), ui.FADE_IN_MS, lambda t: _alpha(win, t))
-
-    win.after(30, fade)
+    _dark_titlebar(win)     # no fade: a see-through window on Windows can come back blank after Alt+Tab
+    _keep_painted(win)
     return win
+
+
+_popups = []
+
+
+def _keep_painted(win):
+    """Windows only: redraws every analyzer popup when one gets focus back, so none is left white."""
+    if os.name != "nt":
+        return
+    _popups.append(win)
+    pending = []
+
+    def redraw():
+        pending.clear()
+        _popups[:] = [w for w in _popups if w.winfo_exists()]
+        for popup in _popups:
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(popup.winfo_id())
+                # invalidate + erase + all child widgets + title bar
+                user32.RedrawWindow(ctypes.c_void_p(hwnd), None, None, 0x0001 | 0x0004 | 0x0080 | 0x0400)
+            except Exception:
+                pass
+
+    def schedule(_event=None):
+        if not pending:                 # one redraw, however many widgets report the focus
+            pending.append(win.after(60, redraw))
+
+    win.bind("<FocusIn>", schedule, add="+")
+    win.bind("<Map>", schedule, add="+")
 
 
 def _alpha(win, value):
@@ -434,6 +462,68 @@ def _button(ui, parent, text, command):
     return ui.GradientButton(parent, text=text, fg_color=ui.ACCENT_ORANGE, hover_color=ui.HOVER_ORANGE,
                              gradient_to=ui.ACCENT_GRADIENT_END, corner_radius=8, height=38, width=200,
                              command=command, bg=ui.NAVY_BLUE)
+
+
+def _secondary(ui, parent, text, command, width=120, height=38):
+    return ui.ctk.CTkButton(parent, text=text, command=command, width=width, height=height, corner_radius=8,
+                            font=("Segoe UI", 12, "bold"), fg_color=ui.SURFACE_BG,
+                            hover_color=ui.BORDER_COLOR, text_color=ui.WHITE)
+
+
+def _picture_card(ui, body, title, img, copy, indent=0, limit=830):
+    """A report picture with its title and Copy button on one row."""
+    card = ui.ctk.CTkFrame(body, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR,
+                           corner_radius=10)
+    card.pack(fill="x", padx=(indent, 0), pady=6)
+    head = ui.ctk.CTkFrame(card, fg_color="transparent")
+    head.pack(fill="x", padx=12, pady=(10, 6))
+    ui.ctk.CTkLabel(head, text=title, font=("Segoe UI", 13, "bold"), text_color=ui.WHITE,
+                    anchor="w").pack(side="left")
+    _secondary(ui, head, "Copy image", copy, width=100, height=28).pack(side="right")
+    width = min(limit - indent, img.width)
+    ui.ctk.CTkLabel(card, text="", image=ui.ctk.CTkImage(light_image=img, size=(width, img.height * width // img.width))
+                    ).pack(anchor="w", padx=12, pady=(0, 12))
+
+
+def _upload_card(ui, parent, title, hint, command):
+    """The main window's upload card: gradient Browse File button, muted text, the whole card clickable."""
+    ctk = ui.ctk
+    zone = ctk.CTkFrame(parent, fg_color=ui.CARD_BG, corner_radius=12, border_width=1, border_color=ui.BORDER_COLOR)
+    zone.grid_columnconfigure(1, weight=1)
+    ui.GradientButton(zone, text="Browse File", font=("Segoe UI", 12, "bold"), fg_color=ui.ACCENT_ORANGE,
+                      hover_color=ui.HOVER_ORANGE, gradient_to=ui.ACCENT_GRADIENT_END, text_color=ui.WHITE,
+                      corner_radius=8, width=132, height=42, command=command, bg=ui.CARD_BG
+                      ).grid(row=0, column=0, padx=ui.px(12), pady=ui.px(12))
+    label = ctk.CTkLabel(zone, text=f"{title}\n{hint}", font=("Segoe UI", 11), text_color=ui.MUTED_TEXT,
+                         anchor="w", justify="left", cursor="hand2")
+    label.grid(row=0, column=1, sticky="ew", padx=10)
+    text = {"title": title, "hint": hint}
+
+    def change(hot=None, **new):
+        text.update(new)
+        label.configure(text=f"{text['title']}\n{text['hint']}")
+        if hot is not None:
+            zone.configure(border_color=ui.HOVER_ORANGE if hot else ui.BORDER_COLOR, border_width=2 if hot else 1)
+
+    zone.change = change
+    for widget in (zone, label):
+        widget.bind("<Button-1>", lambda _e: command())
+        widget.bind("<Enter>", lambda _e: change(hot=True))
+        widget.bind("<Leave>", lambda _e: change(hot=False))
+    return zone
+
+
+def _step(ui, parent, number, title):
+    """The main window's numbered section header."""
+    ctk = ui.ctk
+    row = ctk.CTkFrame(parent, fg_color="transparent")
+    row.pack(fill="x", padx=20, pady=(4, 4))
+    row.grid_columnconfigure(2, weight=1)
+    ctk.CTkLabel(row, text=str(number), width=22, height=22, corner_radius=11, fg_color=ui.STEP_TODO_BG,
+                 text_color=ui.STEP_TODO_TEXT, font=("Segoe UI", 11, "bold")).grid(row=0, column=0)
+    ctk.CTkLabel(row, text=title, font=("Segoe UI", 12, "bold"), text_color=ui.MUTED_TEXT).grid(
+        row=0, column=1, padx=(8, 0))
+    return row
 
 
 def _font(size, bold=False):
@@ -590,7 +680,7 @@ def open_analyzer(ui, path, preset=None, parent=None):
             return "break"
 
         for i, store in enumerate(stores):
-            bg = ui.CARD_BG
+            bg = ui.CARD_BG if i % 2 else ui.LOG_BG
             cell(tk.Label(grid, text=store, bg=bg, fg=ui.WHITE, anchor="w", padx=ui.px(8), font=font), i + 1, 0)
             entry = cell(tk.Entry(grid, width=16, bg=bg, fg=ui.WHITE, insertbackground=ui.WHITE, relief="flat",
                                   justify="right", font=font, highlightthickness=1,
@@ -623,8 +713,7 @@ def open_analyzer(ui, path, preset=None, parent=None):
             show(build_report(df, actual, [s for s, t in zip(stores, ticks) if t.get()]))
 
         _button(ui, foot, "Generate report", generate).pack(side="right")
-        ctk.CTkButton(foot, text="Clear amounts", fg_color=ui.SURFACE_BG, hover_color=ui.CANCEL_COLOR,
-                      height=38, command=clear).pack(side="left")
+        _secondary(ui, foot, "Clear amounts", clear).pack(side="left")
         if preset:
             amounts, hit_stores, note = preset
             for store, entry, hit in zip(stores, entries, ticks):
@@ -637,7 +726,7 @@ def open_analyzer(ui, path, preset=None, parent=None):
         focus(0)
 
     def show(report):
-        out = _window(ui, win, "Sellout Highlights", 920, 620)
+        out = _window(ui, win, "Sellout Highlights", 920, 620, "Edit the text here before you copy it.")
         foot = ctk.CTkFrame(out, fg_color="transparent")
         foot.pack(side="bottom", fill="x", padx=20, pady=14)
         text = ctk.CTkTextbox(out, font=("Segoe UI", 13), wrap="word", fg_color=ui.LOG_BG,
@@ -679,11 +768,9 @@ def open_analyzer(ui, path, preset=None, parent=None):
             # From the tracker, also close the amounts form so Done lands on Tracker Report, like the other reports
             go_back(win, parent) if preset and parent else go_back(out, win)
 
-        ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
-                      hover_color=ui.OPEN_BTN_HOVER, command=done).pack(side="right", padx=(10, 0))
         _button(ui, foot, "Copy report", copy).pack(side="right")
-        ctk.CTkButton(foot, text="Copy graph", fg_color=ui.SURFACE_BG, height=38, width=110,
-                      command=copy_graph).pack(side="right", padx=(0, 10))
+        _secondary(ui, foot, "Done", done).pack(side="right", padx=10)
+        _secondary(ui, foot, "Copy graph", copy_graph).pack(side="right")
 
         def open_data():
             if os.path.exists(_books.get(key, "")):
@@ -711,8 +798,7 @@ def open_analyzer(ui, path, preset=None, parent=None):
 
             wait()
 
-        data_btn = ctk.CTkButton(foot, text="Open cleaned data", fg_color=ui.OPEN_BTN_COLOR,
-                                 hover_color=ui.OPEN_BTN_HOVER, height=38, command=open_data)
+        data_btn = _secondary(ui, foot, "Open cleaned data", open_data, width=150)
         data_btn.pack(side="left")
         _dark(ui, out)
         ui.log_message("Success: sellout report generated.")
@@ -1045,7 +1131,7 @@ def show_employee(ui, parent, file, message):
     ctk = ui.ctk
     with Image.open(file) as source:
         img = source.convert("RGB")
-    out = _window(ui, parent, "Employee Dashboard", 940, 680)
+    out = _window(ui, parent, "Employee Dashboard", 940, 680, "Check the message and picture before posting.")
     foot = ctk.CTkFrame(out, fg_color="transparent")
     foot.pack(side="bottom", fill="x", padx=20, pady=12)
     body = ctk.CTkScrollableFrame(out)
@@ -1069,9 +1155,6 @@ def show_employee(ui, parent, file, message):
                       "success" if ok else "warning")
 
     width = min(860, img.width)
-    ctk.CTkLabel(body, text="", image=ctk.CTkImage(light_image=img, size=(width, img.height * width // img.width))
-                 ).pack()
-
     def copy():
         ok = copy_image(out, img)
         ui.show_toast("Picture copied" if ok else "Could not copy. Use Save PNG", "success" if ok else "warning")
@@ -1083,13 +1166,12 @@ def show_employee(ui, parent, file, message):
         if target:
             shutil.copyfile(file, target)
 
-    ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
-                  hover_color=ui.OPEN_BTN_HOVER, command=lambda: go_back(out, parent)).pack(side="right", padx=(10, 0))
+    _picture_card(ui, body, "Dashboard picture", img, copy)
+
     _button(ui, foot, "Copy all", copy_all).pack(side="right")
-    ctk.CTkButton(foot, text="Copy image", height=38, width=110, command=copy).pack(side="right", padx=10)
-    ctk.CTkButton(foot, text="Copy message", height=38, command=copy_message).pack(side="left")
-    ctk.CTkButton(foot, text="Save PNG", height=38, width=110, fg_color=ui.SURFACE_BG,
-                  command=save).pack(side="left", padx=10)
+    _secondary(ui, foot, "Done", lambda: go_back(out, parent)).pack(side="right", padx=10)
+    _secondary(ui, foot, "Copy message", copy_message).pack(side="left")
+    _secondary(ui, foot, "Save PNG", save).pack(side="left", padx=10)
     _dark(ui, out)
 
 
@@ -1276,10 +1358,9 @@ def open_tracker(ui, parent, path=None, prism=None):
         old.reuse(path, prism)
         return
     ctk = ui.ctk
-    win = ui.tracker_window = _window(ui, parent, "Tracker Report", 680, 670)
+    win = ui.tracker_window = _window(ui, parent, "Tracker Report", 680, 715,
+                                       "Drag the tracker or PRISM file onto this window, or use the buttons.")
     state = {"path": None, "sheets": {}}
-    ctk.CTkLabel(win, text="Load the tracker, then choose the report you need.", font=("Segoe UI", 11),
-                 text_color=ui.MUTED_TEXT, anchor="w").pack(fill="x", padx=20, pady=(0, 6))
 
     def cancel(_event=None):
         go_back(win, parent)
@@ -1297,14 +1378,14 @@ def open_tracker(ui, parent, path=None, prism=None):
     status.pack(side="left", fill="x", expand=True)
     win.bind("<Escape>", cancel)
 
-    def card(title):
-        box = ctk.CTkFrame(win, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR, corner_radius=10)
-        box.pack(fill="x", padx=20, pady=4)
-        ctk.CTkLabel(box, text=title, font=("Segoe UI", 12, "bold"), text_color=ui.SECTION_TEXT, height=20,
-                     anchor="w").pack(fill="x", padx=12, pady=(8, 4))
+    def card():
+        box = ctk.CTkFrame(win, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR, corner_radius=12)
+        box.pack(fill="x", padx=20, pady=(0, 8))
+        ctk.CTkFrame(box, height=8, fg_color="transparent").pack()
         return box
 
-    source = card("Tracker file")
+    head = _step(ui, win, 1, "TRACKER FILE")
+    source = card()
     boxes = ctk.CTkFrame(source, fg_color="transparent")
     boxes.pack(fill="x", padx=12, pady=(0, 6))
     boxes.grid_columnconfigure(1, weight=1)
@@ -1350,7 +1431,7 @@ def open_tracker(ui, parent, path=None, prism=None):
     for column, caption in enumerate(("Sheet", "Report date")):
         ctk.CTkLabel(fields, text=caption, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, height=18,
                      anchor="w").grid(row=0, column=column, sticky="w", padx=(0, 10))
-    menu = ctk.CTkOptionMenu(fields, values=["Check links or browse first"], width=300)
+    menu = ctk.CTkOptionMenu(fields, values=["Check links or add a file"], width=300)
     day = ctk.CTkEntry(fields, width=220)
     yesterday = datetime.date.today() - datetime.timedelta(days=1)
     day.insert(0, f"{yesterday:%B} {yesterday.day}, {yesterday.year}")
@@ -1386,7 +1467,7 @@ def open_tracker(ui, parent, path=None, prism=None):
         ui.log_message(f"Error: Tracker report: {e}")
         if isinstance(e, NotUpdated):
             _warning(ui, win, "Update the executive file first", str(e),
-                     "Update and save the executive file, then click Check links (or Browse file) again.")
+                     "Update and save the executive file, then click Check links (or add the file) again.")
 
     def lock(busy, active=None):
         state["busy"] = busy
@@ -1436,14 +1517,24 @@ def open_tracker(ui, parent, path=None, prism=None):
         pick = next((n for w in wanted for n in names if state["sheets"][n].strip() == w), names[0])
         menu.configure(values=names)
         menu.set(pick)
+        tracker_zone.change(title="Tracker loaded", hint="Click or drop a file to replace it")
         say(f"{len(names)} sheets found. Check the sheet, then generate.")
 
-    def load(path):
+    def load(path, then=None):
         state["path"] = None
         say("Loading the tracker…")
-        run(lambda: (path, _heavy(sheet_list, path)), loaded, fail)
+
+        def done(result):
+            loaded(result)
+            tracker_zone.change(title=os.path.basename(path))
+            if then:
+                then()
+
+        run(lambda: (path, _heavy(sheet_list, path)), done, fail)
 
     def browse():
+        if state.get("busy"):
+            return
         path = filedialog.askopenfilename(parent=win, filetypes=(("Excel", "*.xlsx *.xlsm"),))
         if path:
             load(path)
@@ -1492,9 +1583,12 @@ def open_tracker(ui, parent, path=None, prism=None):
         lock(False)
         say("Link check cancelled. You can browse a file or check again.")
 
-    checker = ctk.CTkButton(row, text="Check links", command=check_links)
-    checker.pack(side="left")
-    ctk.CTkButton(row, text="Browse file", fg_color=ui.SURFACE_BG, command=browse).pack(side="left", padx=8)
+    checker = ctk.CTkButton(head, text="Check links", command=check_links, font=("Segoe UI", 10, "bold"),
+                            fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR, text_color=ui.WHITE,
+                            corner_radius=6, height=22, width=92)
+    checker.grid(row=0, column=2, sticky="e")
+    tracker_zone = _upload_card(ui, row, "Drop the tracker here", "or click to browse (.xlsx, .xlsm)", browse)
+    tracker_zone.pack(fill="x")
 
     names = ("Executive", "Employee", "Daily Insight")
     pages = {}
@@ -1507,12 +1601,13 @@ def open_tracker(ui, parent, path=None, prism=None):
         ui.animate(("tracker-tab", id(win)), 180,        # the chosen page slides up into place
                    lambda t: page.place_configure(y=10 + round(12 * (1 - t))))
 
+    _step(ui, win, 2, "CHOOSE A REPORT")
     tabs = ctk.CTkSegmentedButton(win, values=list(names), command=show_page, height=34,
                                   font=("Segoe UI", 12, "bold"), fg_color=ui.CARD_BG,
                                   unselected_color=ui.CARD_BG, unselected_hover_color=ui.SURFACE_BG,
                                   selected_color=ui.ACCENT_ORANGE, selected_hover_color=ui.HOVER_ORANGE,
                                   text_color=ui.WHITE)
-    tabs.pack(fill="x", padx=20, pady=(10, 6))
+    tabs.pack(fill="x", padx=20, pady=(0, 6))
     panel = ctk.CTkFrame(win, height=210, fg_color=ui.CARD_BG, border_width=1, border_color=ui.BORDER_COLOR,
                          corner_radius=10)
     panel.pack(fill="x", padx=20, pady=(0, 8))
@@ -1635,6 +1730,8 @@ def open_tracker(ui, parent, path=None, prism=None):
         run(lambda: (_heavy(check_updated, path, fresh()), _heavy(tracker_sellout, path, sheet))[1], done, fail, insight)
 
     def upload_prism():
+        if state.get("busy"):
+            return
         file = filedialog.askopenfilename(parent=win, title="Select the PRISM file",
                                           filetypes=(("Sales files", "*.xlsx *.xlsm *.xls *.csv"),))
         if file:
@@ -1644,12 +1741,9 @@ def open_tracker(ui, parent, path=None, prism=None):
 
     daily = pages["Daily Insight"]
     note(daily, "Compares a PRISM export with the actual sellout in the selected tracker sheet.")
-    chosen = ctk.CTkLabel(daily, text="No PRISM file chosen yet.", font=("Segoe UI", 12), text_color=ui.WHITE,
-                          wraplength=580)
-    chosen.pack(pady=(4, 6))
-    upload = ctk.CTkButton(daily, text="Choose PRISM file", height=30, fg_color=ui.SURFACE_BG,
-                           hover_color=ui.BORDER_COLOR, command=upload_prism)
-    upload.pack()
+    prism_zone = _upload_card(ui, daily, "Drop the PRISM file here", "or click to browse (Excel or CSV)",
+                              upload_prism)
+    prism_zone.pack(fill="x", pady=(2, 0))
 
     def make_insight():
         if state.get("busy"):
@@ -1663,10 +1757,100 @@ def open_tracker(ui, parent, path=None, prism=None):
 
     def show_prefill():
         if prefill["path"]:
-            chosen.configure(text=f"PRISM file: {os.path.basename(prefill['path'])}")
-            upload.configure(text="Choose another file")
+            prism_zone.change(title=os.path.basename(prefill["path"]), hint="Click or drop a file to replace it")
 
     show_prefill()
+
+    def take_drop(tracker, sales):
+        """Same as Browse file and Choose PRISM file, for whichever of the two was dropped."""
+        if sales:
+            prefill["path"] = sales
+            show_prefill()
+            tabs.set("Daily Insight")
+            show_page("Daily Insight")
+
+        def insight_now():
+            if sales:
+                use_prism(sales)
+
+        if tracker:
+            load(tracker, then=insight_now)
+        elif state["path"]:
+            insight_now()
+        else:
+            say("PRISM file added. Now drop or browse the tracker file.")
+
+    def sort_drop(paths):
+        """Tells the tracker and the PRISM file apart by their columns, so the drop order does not matter."""
+        if state.get("busy"):
+            say("Please wait for the current task to finish, then drop the file again.")
+            return
+        if not 1 <= len(paths) <= 2 or not all(
+                os.path.isfile(p) and p.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv")) for p in paths):
+            say("Drop the tracker, the PRISM file, or both (Excel or CSV). Nothing was loaded.")
+            return
+
+        def is_sales(path):
+            if path.lower().endswith((".xls", ".csv")):     # the tracker is always .xlsx or .xlsm
+                return True
+            return "daily_sale_analyzer" in (ui._sniff_file(path)[1] or ())
+
+        def done(flags):
+            sales = [p for p, flag in zip(paths, flags) if flag]
+            trackers = [p for p, flag in zip(paths, flags) if not flag]
+            if len(sales) > 1 or len(trackers) > 1:
+                kind = "PRISM" if len(sales) > 1 else "tracker"
+                say(f"Both files look like {kind} files. Drop one tracker and one PRISM file.")
+                return
+            say("")
+            take_drop(trackers[0] if trackers else None, sales[0] if sales else None)
+
+        say("Checking the dropped file(s)…")
+        run(lambda: [is_sales(p) for p in paths], done, fail)
+
+    lit = {"zone": None}
+
+    def highlight(zone):
+        """Lights one upload card (or none), redrawing only when that changes."""
+        if zone is lit["zone"]:
+            return
+        if lit["zone"] is not None:
+            lit["zone"].change(hot=False)
+        lit["zone"] = zone
+        if zone is not None:
+            zone.change(hot=True)
+
+    def zone_at(x, y):
+        for zone in (tracker_zone, prism_zone):
+            if (zone.winfo_ismapped() and 0 <= x - zone.winfo_rootx() < zone.winfo_width()
+                    and 0 <= y - zone.winfo_rooty() < zone.winfo_height()):
+                return zone
+        return None
+
+    def drag_over(event):
+        highlight(zone_at(event.x_root, event.y_root))
+        return event.action
+
+    def drag_leave(event):
+        highlight(None)
+        return event.action
+
+    def drop(event):
+        highlight(None)
+        paths = list(win.tk.splitlist(event.data))      # handles spaces and braces in file names
+        win.after(10, sort_drop, paths)                 # answer Explorer first, then do the work
+        return event.action
+
+    try:
+        from tkinterdnd2 import DND_FILES               # the main window has already loaded tkdnd
+        win.drop_target_register(DND_FILES)             # one target covers everything in this window
+        win.dnd_bind("<<DropEnter>>", drag_over)
+        win.dnd_bind("<<DropPosition>>", drag_over)
+        win.dnd_bind("<<DropLeave>>", drag_leave)
+        win.dnd_bind("<<Drop>>", drop)
+    except Exception as e:
+        ui.log_message(f"Drag and drop is unavailable in Tracker Report ({e}). Use the buttons instead.")
+
     _dark(ui, win)
     tabs.set(names[0])
     show_page(names[0])
@@ -1697,7 +1881,7 @@ def open_tracker(ui, parent, path=None, prism=None):
 def show_tracker(ui, parent, intro, shots):
     from PIL import Image
     ctk = ui.ctk
-    out = _window(ui, parent, "Tracker Report Preview", 940, 680)
+    out = _window(ui, parent, "Tracker Report Preview", 940, 680, "Edit the message if needed, then copy the full report.")
     foot = ctk.CTkFrame(out, fg_color="transparent")
     foot.pack(side="bottom", fill="x", padx=20, pady=12)
     body = ctk.CTkScrollableFrame(out)
@@ -1739,12 +1923,7 @@ def show_tracker(ui, parent, intro, shots):
         with Image.open(file) as source:
             img = source.convert("RGB")
         pictures.append((parent_title, title, indent, file, img))
-        ctk.CTkLabel(body, text=title, font=heading, anchor="w").pack(fill="x", padx=(indent, 0), pady=(14, 4))
-        width = min(860 - indent, img.width)
-        ctk.CTkLabel(body, text="", image=ctk.CTkImage(light_image=img, size=(width, img.height * width // img.width))
-                     ).pack(anchor="w", padx=(indent, 0))
-        ctk.CTkButton(body, text="Copy image", command=lambda i=img: copy_picture(i)
-                      ).pack(anchor="w", padx=(indent, 0), pady=4)
+        _picture_card(ui, body, title, img, lambda i=img: copy_picture(i), indent)
 
     def copy_all():
         message = text.get("1.0", "end-1c")
@@ -1763,10 +1942,9 @@ def show_tracker(ui, parent, intro, shots):
         ui.show_toast("Full report copied" if ok else "Could not copy. Copy each part instead",
                       "success" if ok else "warning")
 
-    ctk.CTkButton(foot, text="Done", height=38, width=110, fg_color=ui.OPEN_BTN_COLOR,
-                  hover_color=ui.OPEN_BTN_HOVER, command=lambda: go_back(out, parent)).pack(side="right", padx=(10, 0))
     _button(ui, foot, "Copy full report", copy_all).pack(side="right")
-    ctk.CTkButton(foot, text="Copy message", command=copy_text).pack(side="left")
+    _secondary(ui, foot, "Done", lambda: go_back(out, parent)).pack(side="right", padx=10)
+    _secondary(ui, foot, "Copy message", copy_text).pack(side="left")
     _dark(ui, out)
 
 
