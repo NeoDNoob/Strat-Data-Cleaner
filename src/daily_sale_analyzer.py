@@ -1711,6 +1711,26 @@ on run argv
         set wb to workbook bookName
         if read only of wb then error "Excel opened the tracker read-only. Nothing was posted."
         set ws to worksheet sheetName of wb
+        set changed to false
+        try
+            repeat with i from 6 to (count of argv) by 5
+                set nowValue to value of range (item (i + 2) of argv) of ws
+                set wanted to (item (i + 1) of argv) as number
+                if class of nowValue is text then
+                    if wanted is not 0 then set changed to true    -- a dash typed for no sellout counts as 0
+                else if (nowValue - wanted) > 0.005 or (wanted - nowValue) > 0.005 then
+                    set changed to true
+                end if
+                set headerNow to (value of range (item (i + 3) of argv) of ws) as text
+                if my squeeze(headerNow) is not my squeeze(item (i + 4) of argv) then set changed to true
+            end repeat
+        on error
+            set changed to true
+        end try
+        if changed then
+            close wb saving no
+            error "The tracker changed after the preview. Please preview again. Nothing was posted."
+        end if
         if isLocked is "1" then
             try
                 unprotect ws password secret
@@ -1719,7 +1739,7 @@ on run argv
         end if
         set problem to ""
         try
-            repeat with i from 6 to (count of argv) by 2
+            repeat with i from 6 to (count of argv) by 5
                 set value of range (item i of argv) of ws to ((item (i + 1) of argv) as number)
             end repeat
         on error errText
@@ -1745,6 +1765,15 @@ on isOpen(bookName)
     end try
     return false
 end isOpen
+
+-- the same text with spaces removed, so extra spacing in a store name does not matter
+on squeeze(words)
+    set AppleScript's text item delimiters to " "
+    set parts to text items of (words as text)
+    set AppleScript's text item delimiters to ""
+    set joined to parts as text
+    return joined
+end squeeze
 """
 
 
@@ -1765,7 +1794,7 @@ def read_post(path, day):
                             if text(r, c).upper() == "DAILY SALES"), (None, None))
     if head is None:
         raise ValueError("The Daily Sales header was not found.")
-    sales = {}
+    sales, where = {}, {}
     for r in range(head + 1, head + 101):
         if "GRAND TOTAL" in text(r, 3).upper():
             break
@@ -1778,6 +1807,7 @@ def read_post(path, day):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"Daily Sales for {name} is blank or an error.")
         sales[name] = float(value)
+        where[name] = ws.cell(r, sales_col).coordinate
 
     if text(2, 23).upper() != "DATE":
         raise ValueError("Cell W2 is not Date. The layout has changed.")
@@ -1794,7 +1824,8 @@ def read_post(path, day):
         address = ws.cell(row, col).coordinate
         if str(formulas[address].value).startswith("="):
             raise ValueError(f"{address} has a formula.")
-        cells.append({"store": text(3, col), "cell": address, "old": ws.cell(row, col).value, "new": sales[name]})
+        cells.append({"store": text(3, col), "cell": address, "old": ws.cell(row, col).value, "new": sales[name],
+                      "source": where[name], "header": ws.cell(3, col).coordinate})
         used.add(name)
         col += 1
     missing = [n for n in sales if n not in used]
@@ -1804,10 +1835,12 @@ def read_post(path, day):
             "sig": ";".join(f"{c['cell']}={c['new']!r}" for c in cells), "cells": cells}
 
 
-def post_sales_mac(link, day, expect=None, password=""):
-    result = read_post(copy_with_excel(link), day)
-    guard = result.pop("protection")
-    if result["locked"]:
+def post_sales_mac(link, day, expect=None, password="", preview=None):
+    """The preview reads a copy. Saving reuses that preview and opens the tracker only once: the script itself
+    checks that the sales and store names still match before it writes anything."""
+    result = preview or read_post(copy_with_excel(link), day)
+    guard = result.pop("protection", None)
+    if guard is not None and result["locked"]:
         # Mac Excel puts back only the default protection, so anything customised must not be unprotected
         allowed = ("formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "insertHyperlinks",
                    "deleteColumns", "deleteRows", "sort", "autoFilter", "pivotTables")
@@ -1825,7 +1858,7 @@ def post_sales_mac(link, day, expect=None, password=""):
     args = [url, urllib.parse.unquote(url.rsplit("/", 1)[-1]), result["sheet"], password,
             "1" if result["locked"] else "0"]
     for c in result["cells"]:
-        args += [c["cell"], repr(c["new"])]
+        args += [c["cell"], repr(c["new"]), c["source"], c["header"], c["store"]]
     done = subprocess.run(["osascript", "-"] + args, input=MAC_POST_SCRIPT, capture_output=True, text=True,
                           timeout=240)
     if done.returncode:
@@ -1834,10 +1867,10 @@ def post_sales_mac(link, day, expect=None, password=""):
 
 
 @ok_circular()
-def post_sales(link, day, expect=None, password=""):
+def post_sales(link, day, expect=None, password="", preview=None):
     """Preview when expect is None. Otherwise writes, but only if the sales still match that preview."""
     if sys.platform == "darwin":
-        return post_sales_mac(link, day, expect, password)
+        return post_sales_mac(link, day, expect, password, preview)
     if sys.platform != "win32":
         raise RuntimeError("Post Sales needs desktop Excel on Windows or Mac.")
     job = {"path": link, "sheet": f"{day:%B %Y}".upper(), "write": expect is not None,
@@ -2443,7 +2476,7 @@ def open_tracker(ui, parent, path=None, prism=None):
                 say(f"Posted {_day(date)} sales and saved. Let OneDrive finish syncing.")
 
             say("Saving to the tracker…")
-            run(lambda: _heavy(post_sales, url, date, result["sig"], secret), saved, post_failed, post,
+            run(lambda: _heavy(post_sales, url, date, result["sig"], secret, result), saved, post_failed, post,
                 name=f"Posting {_day(date)} sales to the tracker")
 
         _button(ui, foot, "Save to tracker", save).pack(side="right")
