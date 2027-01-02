@@ -1767,9 +1767,9 @@ on isOpen(bookName)
 end isOpen
 
 -- the same text with spaces removed, so extra spacing in a store name does not matter
-on squeeze(words)
+on squeeze(rawName)
     set AppleScript's text item delimiters to " "
-    set parts to text items of (words as text)
+    set parts to text items of (rawName as text)
     set AppleScript's text item delimiters to ""
     set joined to parts as text
     return joined
