@@ -1,5 +1,6 @@
 """Daily Sale Analyzer: cleans with the Brand-Model Cleaner's rules, then writes the sellout highlights."""
 import base64
+import contextlib
 import ctypes
 import datetime
 import html
@@ -62,14 +63,18 @@ def load_data(path):
     df["DAY"] = pd.to_datetime(df["RCPT_DATE"], errors="coerce").dt.normalize()
     df = df.dropna(subset=["DAY", "STORE_NAME"])
     df["STORE_NAME"] = df["STORE_NAME"].map(store_name)
-    if df["DAY"].nunique() < 2:
-        raise ValueError("The file needs at least two sales dates to compare.")
+    if df.empty:
+        raise ValueError("The file has no dated sales rows.")
     return df
 
 
 def latest_days(df):
     days = sorted(df["DAY"].unique())
-    return days[-1], days[-2]
+    last = days[-1]
+    prev = days[-2] if len(days) > 1 else None
+    if prev is not None and (prev.year, prev.month) != (last.year, last.month):
+        prev = None        # the first day of a month is reported on its own
+    return last, prev
 
 
 def _day(d):
@@ -169,27 +174,34 @@ def build_report(df, actual, ticked):
 
     now, before = cur["EXT_PRICE_W_TAX"].sum(), old["EXT_PRICE_W_TAX"].sum()
     out += ["", "SELLOUT HIGHLIGHTS SUMMARY:", ""]
-    if before > 0:
-        change = now / before - 1
-        word = "increased" if change > 0 else "declined" if change < 0 else "not changed"
-        text = (f"Yesterday's sellout ({_day(last)}) has {word} by {abs(change):.0%} compared to "
-                f"the sellout of {_day(prev)}.")
+    if prev is None:
+        text = f"Yesterday's sellout ({_day(last)}) totaled {_num(now)}."
+        best = cur.groupby("BRAND")["EXT_PRICE_W_TAX"].sum().sort_values(ascending=False).head(TOP_BRANDS)
+        best = ", ".join(f"{x} ({_num(v)})" for x, v in best.items() if v > 0)
+        if best:
+            text += f" Top brands were {best}."
     else:
-        text = f"Yesterday's sellout totaled {_num(now)}; there is no positive total on {_day(prev)} to compare."
-    a = cur.groupby("BRAND")["EXT_PRICE_W_TAX"].sum()
-    b = old.groupby("BRAND")["EXT_PRICE_W_TAX"].sum()
-    diff = a.sub(b, fill_value=0).sort_values()
+        if before > 0:
+            change = now / before - 1
+            word = "increased" if change > 0 else "declined" if change < 0 else "not changed"
+            text = (f"Yesterday's sellout ({_day(last)}) has {word} by {abs(change):.0%} compared to "
+                    f"the sellout of {_day(prev)}.")
+        else:
+            text = f"Yesterday's sellout totaled {_num(now)}; there is no positive total on {_day(prev)} to compare."
+        a = cur.groupby("BRAND")["EXT_PRICE_W_TAX"].sum()
+        b = old.groupby("BRAND")["EXT_PRICE_W_TAX"].sum()
+        diff = a.sub(b, fill_value=0).sort_values()
 
-    def names(brands):
-        return ", ".join(f"{x} ({a.get(x, 0) / b[x] - 1:+.2%})" if b.get(x, 0) > 0 else f"{x} (no prior sales)"
-                         for x in brands)
+        def names(brands):
+            return ", ".join(f"{x} ({a.get(x, 0) / b[x] - 1:+.2%})" if b.get(x, 0) > 0 else f"{x} (no prior sales)"
+                             for x in brands)
 
-    down = names(diff[diff < 0].head(TOP_BRANDS).index)
-    up = names(diff[diff > 0].iloc[::-1].head(TOP_BRANDS).index)
-    if down:
-        text += f" Brands that contributed to the decline were {down}."
-    if up:
-        text += f" Brands with the biggest increases were {up}."
+        down = names(diff[diff < 0].head(TOP_BRANDS).index)
+        up = names(diff[diff > 0].iloc[::-1].head(TOP_BRANDS).index)
+        if down:
+            text += f" Brands that contributed to the decline were {down}."
+        if up:
+            text += f" Brands with the biggest increases were {up}."
     out += [text, "", "Stores that reached their daily targets:", ""]
     for store in ticked:
         out += _store_block(store, cur[cur["STORE_NAME"] == store])
@@ -652,21 +664,52 @@ def open_analyzer(ui, path, preset=None, parent=None):
             widget.grid(row=row, column=col, sticky="nsew", padx=(0, 1), pady=(0, 1), ipady=ui.px(4))
             return widget
 
-        for col, name in enumerate(("Store Name", "Actual Sellout", "Hit target")):
+        for col, name in enumerate(("Store Name", "Actual Sellout")):
             cell(tk.Label(grid, text=name, bg=ui.SURFACE_BG, fg=ui.SECTION_TEXT, anchor="w", padx=ui.px(8),
                           font=font + ("bold",)), 0, col)
-        entries, ticks = [], []
+        entries, ticks, boxes = [], [], []
+
+        def reveal(widget):
+            grid.update_idletasks()
+            top = widget.winfo_y() / max(grid.winfo_height(), 1)
+            view = grid._parent_canvas.yview()
+            if not view[0] <= top < view[1] - 0.05:
+                grid._parent_canvas.yview_moveto(max(top - 0.1, 0))
 
         def focus(i):
             if 0 <= i < len(entries):
                 entries[i].focus_set()
                 entries[i].select_range(0, "end")
-                grid.update_idletasks()
-                top = entries[i].winfo_y() / max(grid.winfo_height(), 1)
-                view = grid._parent_canvas.yview()
-                if not view[0] <= top < view[1] - 0.05:
-                    grid._parent_canvas.yview_moveto(max(top - 0.1, 0))
+                reveal(entries[i])
             return "break"
+
+        def focus_box(i):
+            if 0 <= i < len(boxes):
+                boxes[i].focus_set()    # the <FocusIn> binding scrolls it into view
+            return "break"
+
+        # header box: ticks every store, or unticks them all when every one is already ticked
+        every = tk.IntVar(master=win)       # 0 = none, 1 = all, 2 = some (drawn as mixed)
+
+        def sync(*_):
+            on = sum(t.get() for t in ticks)
+            every.set(0 if not on else 1 if on == len(ticks) else 2)
+
+        def toggle_all():
+            value = not all(t.get() for t in ticks)
+            for t in ticks:
+                t.set(value)
+
+        def check(row, col, bg, **options):
+            return cell(tk.Checkbutton(grid, bg=bg, activebackground=bg, selectcolor=ui.SURFACE_BG,
+                                       fg=ui.WHITE, activeforeground=ui.WHITE, bd=0, takefocus=1,
+                                       highlightthickness=1, highlightbackground=bg,
+                                       highlightcolor=ui.ACCENT_ORANGE, **options), row, col)
+
+        master = check(0, 2, ui.SURFACE_BG, text="Hit target", variable=every, tristatevalue=2,
+                       command=toggle_all, font=font + ("bold",))
+        master.bind("<FocusIn>", lambda _e: reveal(master))
+        master.bind("<Down>", lambda _e: focus_box(0))
 
         def paste(_event, start):
             try:
@@ -686,13 +729,18 @@ def open_analyzer(ui, path, preset=None, parent=None):
                                   justify="right", font=font, highlightthickness=1,
                                   highlightbackground=bg, highlightcolor=ui.ACCENT_ORANGE), i + 1, 1)
             hit = tk.BooleanVar(master=win)
-            cell(tk.Checkbutton(grid, variable=hit, bg=bg, activebackground=bg, selectcolor=ui.SURFACE_BG,
-                                fg=ui.WHITE, activeforeground=ui.WHITE, bd=0, takefocus=0), i + 1, 2)
+            box = check(i + 1, 2, bg, variable=hit)
+            hit.trace_add("write", sync)
+            box.bind("<FocusIn>", lambda e: reveal(e.widget))
+            for key, step in (("<Return>", 1), ("<Down>", 1), ("<Up>", -1)):
+                box.bind(key, lambda e, j=i + step: focus_box(j))
+            entry.bind("<FocusIn>", lambda e: reveal(e.widget))
             entry.bind("<<Paste>>", lambda e, i=i: paste(e, i))
             for key, step in (("<Return>", 1), ("<Down>", 1), ("<Up>", -1)):
                 entry.bind(key, lambda e, j=i + step: focus(j))
             entries.append(entry)
             ticks.append(hit)
+            boxes.append(box)
 
         def clear():
             for entry in entries:
@@ -710,7 +758,10 @@ def open_analyzer(ui, path, preset=None, parent=None):
                     return
                 if value is not None:
                     actual[store] = value
-            show(build_report(df, actual, [s for s, t in zip(stores, ticks) if t.get()]))
+            reached = [s for s, t in zip(stores, ticks) if t.get()]
+            ui.log_message(f"Running sellout report: {len(actual)} store amount(s), "
+                           f"{len(reached)} ticked as hit target.")
+            show(build_report(df, actual, reached))
 
         _button(ui, foot, "Generate report", generate).pack(side="right")
         _secondary(ui, foot, "Clear amounts", clear).pack(side="left")
@@ -748,13 +799,15 @@ def open_analyzer(ui, path, preset=None, parent=None):
                 box.tag_add("head", f"{n}.{span[0]}", f"{n}.{span[1]}")
 
         from PIL import Image, ImageTk
-        graph = render_trend(_cache[key])
-        width = ui.px(780)
-        out.graph_photo = ImageTk.PhotoImage(graph.resize((width, graph.height * width // graph.width),
-                                                          Image.LANCZOS), master=out)   # kept so Tk keeps it
-        at = box.search("Stores that reached their daily targets:", "1.0") or "end"
-        box.insert(at, "\n")
-        box.image_create(at, image=out.graph_photo)
+        one_day = latest_days(_cache[key])[1] is None and _cache[key]["DAY"].nunique() < 2
+        graph = None if one_day else render_trend(_cache[key])
+        if graph:
+            width = ui.px(780)
+            out.graph_photo = ImageTk.PhotoImage(graph.resize((width, graph.height * width // graph.width),
+                                                              Image.LANCZOS), master=out)   # kept so Tk keeps it
+            at = box.search("Stores that reached their daily targets:", "1.0") or "end"
+            box.insert(at, "\n")
+            box.image_create(at, image=out.graph_photo)
 
         def copy_graph():
             ok = copy_image(out, graph)
@@ -770,7 +823,8 @@ def open_analyzer(ui, path, preset=None, parent=None):
 
         _button(ui, foot, "Copy report", copy).pack(side="right")
         _secondary(ui, foot, "Done", done).pack(side="right", padx=10)
-        _secondary(ui, foot, "Copy graph", copy_graph).pack(side="right")
+        if graph:
+            _secondary(ui, foot, "Copy graph", copy_graph).pack(side="right")
 
         def open_data():
             if os.path.exists(_books.get(key, "")):
@@ -807,6 +861,9 @@ def open_analyzer(ui, path, preset=None, parent=None):
     if key in _cache:
         form(_cache[key])
         return
+    import time
+    started = time.time()
+    ui.log_message(f"Processing file on '{os.path.basename(path)}' using Daily Sale Analyzer...")
     pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
     job = pool.submit(load_data, path)
     pool.shutdown(wait=False)
@@ -822,6 +879,8 @@ def open_analyzer(ui, path, preset=None, parent=None):
             ui.log_message(f"Error: Daily Sale Analyzer: {job.exception()}")
         else:
             _cache[key] = job.result()
+            ui.log_message(f"Success: PRISM file loaded, {len(_cache[key]):,} rows "
+                           f"({time.time() - started:.1f}s).")
             form(_cache[key])
 
     poll()
@@ -914,8 +973,224 @@ def _fetch(url):
     return done.stdout
 
 
-def download(link):
-    """Works only for 'anyone with the link' SharePoint / OneDrive links."""
+# Used when Excel cannot open the address itself: open it like "Open in Desktop App", then wait for the workbook
+DESKTOP_PS = r"""
+    if ($xl) {
+      try { if ($xl.Workbooks.Count -eq 0) { $xl.Quit() } } catch {}
+      try { $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch {}
+    }
+    $xl = $null; $own = $false   # the workbook opened below stays open for the next check or post
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ExcelWindows {
+  delegate bool Callback(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Callback c, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, Callback c, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid,
+    [MarshalAs(UnmanagedType.IDispatch)] out object o);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  public static void SendBack(long h) { SetWindowPos(new IntPtr(h), new IntPtr(1), 0, 0, 0, 0, 0x13); }
+  public static object[] All() {
+    var found = new List<object>();
+    EnumWindows((top, x) => {
+      EnumChildWindows(top, (h, y) => {
+        var name = new StringBuilder(64);
+        GetClassName(h, name, 64);
+        if (name.ToString() == "EXCEL7") {
+          var iid = new Guid("00020400-0000-0000-C000-000000000046");
+          object o;
+          if (AccessibleObjectFromWindow(h, 0xFFFFFFF0, ref iid, out o) == 0) found.Add(o);
+        }
+        return true;
+      }, IntPtr.Zero);
+      return true;
+    }, IntPtr.Zero);
+    return found.ToArray();
+  }
+}
+'@
+    function Find-Book {
+      foreach ($window in [ExcelWindows]::All()) {
+        try { $book = $window.Parent; if ([Uri]::UnescapeDataString($book.Name) -eq $file) { return $book } } catch {}
+      }
+    }
+    $wb = Find-Book
+    if (-not $wb) {
+      $opened = $true
+      Start-Process ('ms-excel:ofe|u|' + $job.path.Replace(' ', '%20'))
+      foreach ($try in 1..90) {
+        Start-Sleep -Seconds 1
+        $wb = Find-Book
+        if ($wb) { Start-Sleep -Seconds 3; break }
+      }
+    }
+    if (-not $wb) { throw "$file did not open. Check Excel for a sign-in or Enable Editing prompt, then try again." }
+    $xl = $wb.Application
+    function Count-Shown { @($xl.Workbooks | Where-Object { $_.Windows.Count -and $_.Windows.Item(1).Visible }).Count }
+    foreach ($try in 1..60) {   # a workbook that has only just opened refuses commands until it has loaded
+      try { if ($xl.Ready -and $wb.Worksheets.Count -gt 0) { break } } catch {}
+      Start-Sleep -Seconds 1
+    }
+    if ($opened) { try { [ExcelWindows]::SendBack($wb.Windows.Item(1).Hwnd) } catch {} }   # behind the app
+"""
+
+# Saves a copy of a signed-in SharePoint file through Excel; a plain download only reaches "anyone with the link" shares
+COPY_PS = r"""
+$ErrorActionPreference = 'Stop'
+$job = $env:TRACKER_JOB | ConvertFrom-Json
+$file = [Uri]::UnescapeDataString(($job.path -split '/')[-1])
+$xl = $null; $wb = $null; $own = $false; $opened = $false; $ok = $false
+try {
+  $xl = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
+  $wb = @($xl.Workbooks | Where-Object { [Uri]::UnescapeDataString($_.Name) -eq $file })[0]
+} catch {}
+try {
+  if (-not $wb) {
+    $own = $true
+    $xl = New-Object -ComObject Excel.Application
+    $xl.Visible = $true; $xl.DisplayAlerts = $false; $xl.AutomationSecurity = 3
+    try { if ([Uri]::UnescapeDataString($job.path).Length -gt 218) { throw 'too long' }; $wb = $xl.Workbooks.Open($job.path, 0, $true) }
+    catch {__OPEN_DESKTOP__    }
+  }
+  foreach ($try in 1..30) {
+    try { $wb.SaveCopyAs($job.copy); $ok = $true; break } catch { if ($try -eq 30) { throw }; Start-Sleep -Seconds 1 }
+  }
+} finally {
+  if ($wb -and ($own -or ($opened -and $ok -and -not $job.keep))) {
+    foreach ($try in 1..10) { try { $wb.Close($false); break } catch { Start-Sleep -Seconds 1 } }
+    try {   # quit unless another workbook is on screen (hidden ones such as PERSONAL.XLSB do not count)
+      if (@($xl.Workbooks | Where-Object { $_.Windows.Count -and $_.Windows.Item(1).Visible }).Count -eq 0) { $xl.Quit() }
+    } catch {}
+  } elseif ($opened) { try { $xl.WindowState = -4143 } catch {} }   # failed: show it
+}
+"""
+
+
+COPY_PS = COPY_PS.replace("__OPEN_DESKTOP__", DESKTOP_PS)
+
+
+# macOS: open like "Open in Desktop App", save a temporary copy, then close that copy (the online file is untouched)
+MAC_COPY_SCRIPT = """
+on run argv
+    set {link, bookName, copyPath} to {item 1 of argv, item 2 of argv, item 3 of argv}
+    tell application "Microsoft Excel"
+        if exists workbook bookName then error "Close " & bookName & " in Excel first, then check again."
+    end tell
+    do shell script "open " & quoted form of ("ms-excel:ofe|u|" & link)
+    set found to false
+    repeat 90 times
+        delay 1
+        tell application "Microsoft Excel"
+            if exists workbook bookName then set found to true
+        end tell
+        if found then exit repeat
+    end repeat
+    if not found then error bookName & " did not open. Answer any Excel prompt, then check again."
+    delay 3
+    tell application "Microsoft Excel"
+        if copyPath ends with ".xlsm" then
+            save workbook as (workbook bookName) filename copyPath file format macro enabled XML file format
+        else
+            save workbook as (workbook bookName) filename copyPath file format Excel XML file format
+        end if
+        set copyName to do shell script "basename " & quoted form of copyPath
+        close workbook copyName saving no
+    end tell
+end run
+"""
+_excel_lock = threading.Lock()
+
+
+def direct_address(link):
+    """The file's own address (no ?web=1) for a path link to a SharePoint workbook; None for a share link."""
+    parts = urllib.parse.urlsplit(link.strip())
+    if (parts.scheme != "https" or not parts.netloc.lower().endswith(".sharepoint.com")
+            or "/:" in parts.path or not parts.path.lower().endswith((".xlsx", ".xlsm"))):
+        return None
+    return urllib.parse.urlunsplit(parts._replace(query="", fragment=""))
+
+
+# Presses OK on Excel's circular reference warning, and on no other box. Runs beside an Excel job.
+CIRCULAR_PS = r"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$auto = [System.Windows.Automation.AutomationElement]
+$all = [System.Windows.Automation.Condition]::TrueCondition
+$until = (Get-Date).AddMinutes(9)
+while ((Get-Date) -lt $until) {
+  Start-Sleep -Milliseconds 500
+  foreach ($excel in @(Get-Process EXCEL -ErrorAction SilentlyContinue)) {
+    try {
+      $mine = New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $excel.Id)
+      foreach ($top in $auto::RootElement.FindAll('Children', $mine)) {
+        foreach ($box in @($top) + @($top.FindAll('Children', $all))) {
+          if ($box.Current.ClassName -notin 'NUIDialog', '#32770') { continue }
+          $parts = @($box.FindAll('Descendants', $all))
+          if ((($parts | ForEach-Object { $_.Current.Name }) -join ' ') -notmatch 'circular reference') { continue }
+          $ok = $parts | Where-Object { $_.Current.Name -eq 'OK' } | Select-Object -First 1
+          if ($ok) { $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+        }
+      }
+    } catch {}
+  }
+}
+"""
+
+
+@contextlib.contextmanager
+def ok_circular():
+    watcher = None
+    if sys.platform == "win32":
+        watcher = subprocess.Popen(["powershell", "-NoProfile", "-STA", "-Command", CIRCULAR_PS],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        yield
+    finally:
+        if watcher:
+            watcher.kill()
+
+
+@ok_circular()
+def copy_with_excel(address, keep=False):
+    if sys.platform not in ("win32", "darwin"):
+        raise ValueError("This link needs desktop Excel. Use Browse instead.")
+    folder = tempfile.mkdtemp()        # the copy's name is unique, as Excel cannot hold two books of one name
+    path = os.path.join(folder, "copy-" + os.path.basename(folder) + os.path.splitext(address)[1].lower())
+    if sys.platform == "darwin":
+        link = address.replace(" ", "%20")
+        name = urllib.parse.unquote(link.rsplit("/", 1)[-1])
+        done = subprocess.run(["osascript", "-", link, name, path], input=MAC_COPY_SCRIPT, capture_output=True,
+                              text=True, timeout=240)
+        if done.returncode or not os.path.exists(path):
+            error = done.stderr.strip()
+            if "-1743" in error:
+                error = "Allow this app to control Microsoft Excel in System Settings > Privacy & Security > Automation."
+            raise ValueError("Excel for Mac could not copy the file. " + error[:300])
+        return path
+    done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", COPY_PS], capture_output=True, text=True,
+                          env=dict(os.environ, TRACKER_JOB=json.dumps({"path": address, "copy": path, "keep": keep})),
+                          timeout=240, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode or not os.path.exists(path):
+        raise ValueError("Excel could not open the link. Check that Excel is signed in to your work account. "
+                         + done.stderr.strip()[:200])
+    return path
+
+
+def download(link, keep=False):
+    """A path link is copied through Excel; an 'anyone with the link' share is downloaded."""
+    address = direct_address(link)
+    if address:
+        with _excel_lock:              # Excel opens one link at a time, or the second request gets lost
+            try:
+                return copy_with_excel(address, keep)
+            except (ValueError, subprocess.TimeoutExpired):
+                if sys.platform != "win32":
+                    raise      # on a Mac the file is now open, so the first message is the useful one
+                return copy_with_excel(address, keep)      # the first try often only gets the file open
     parts = urllib.parse.urlsplit(link.strip())
     query = urllib.parse.parse_qsl(parts.query) + [("download", "1")]
     url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
@@ -1281,6 +1556,128 @@ def run_excel(job):
         raise RuntimeError("Excel could not take the pictures: " + done.stderr.strip()[:300])
 
 
+# Post Sales: copies the "Daily Sales" column into yesterday's row of the table at W1:W34 and to its right.
+# Excel opens the online tracker itself, signed in as the Office user, so it can save back to SharePoint.
+POST_PS = r"""
+$ErrorActionPreference = 'Stop'
+$job = $env:TRACKER_JOB | ConvertFrom-Json
+$xl = $null
+$wb = $null
+$own = $false
+$autosave = $null
+$posted = $false; $opened = $false; $ok = $false
+# Use the tracker if it is already open in Excel; only open the address when it is not
+$file = [Uri]::UnescapeDataString(($job.path -split '/')[-1])
+try {
+  $xl = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
+  $wb = @($xl.Workbooks | Where-Object { [Uri]::UnescapeDataString($_.Name) -eq $file })[0]
+} catch {}
+function text($r, $c) { (([string]$ws.Cells.Item($r, $c).Value2) -replace '\s+', ' ').Trim() }
+try {
+  if (-not $wb) {
+    $own = $true
+    $xl = New-Object -ComObject Excel.Application
+    $xl.Visible = $true; $xl.DisplayAlerts = $false; $xl.AutomationSecurity = 3   # visible: a sign-in may be asked
+    try { if ([Uri]::UnescapeDataString($job.path).Length -gt 218) { throw 'too long' }; $wb = $xl.Workbooks.Open($job.path, 0, (-not $job.write)) }   # 0 = keep the saved values of linked formulas
+    catch {__OPEN_DESKTOP__    }
+  }
+  if ($job.write) {
+    if ($wb.ReadOnly) { try { $wb.LockServerFile() } catch {} }
+    if ($wb.ReadOnly) { throw 'Excel opened the link read-only. Check that your Office account can edit the tracker.' }
+    try { $autosave = $wb.AutoSaveOn; $wb.AutoSaveOn = $false } catch {}   # save once, after the sheet is protected again
+  }
+  $ws = @($wb.Worksheets | Where-Object { $_.Name.Trim() -eq $job.sheet })[0]
+  if (-not $ws) { throw "There is no $($job.sheet) sheet." }
+
+  $head = 0
+  foreach ($r in 1..30) { foreach ($c in 1..20) { if (-not $head -and (text $r $c) -eq 'Daily Sales') { $head = $r; $salesCol = $c } } }
+  if (-not $head) { throw 'The Daily Sales header was not found.' }
+  $sales = @{}
+  foreach ($r in ($head + 1)..($head + 100)) {
+    if ((text $r 3) -like '*GRAND TOTAL*') { break }
+    $name = text $r 4
+    if ($name -and $name -notlike '*Total*') {
+      $v = $ws.Cells.Item($r, $salesCol).Value2
+      if ($v -is [string] -and $v -match '^\s*[-.\u2013\u2014]+\s*$') { $v = [double]0 }   # "-" or "." typed for no sellout
+      if ($v -isnot [double]) { throw "Daily Sales for $name is blank or an error." }
+      $sales[$name] = $v
+    }
+  }
+
+  if ((text 2 23) -ne 'Date') { throw 'Cell W2 is not Date. The layout has changed.' }
+  $row = 0
+  foreach ($r in 4..34) { if ($ws.Cells.Item($r, 23).Value2 -eq $job.date) { $row = $r; break } }
+  if (-not $row) { throw 'Yesterday was not found in W4:W34.' }
+
+  $cells = @(); $used = @{}; $c = 24
+  while (text 3 $c) {
+    $name = text 3 $c
+    if (-not $sales.ContainsKey($name)) { throw "$name is in row 3 but not in the store list." }
+    $cell = $ws.Cells.Item($row, $c)
+    if ($cell.HasFormula) { throw "$($cell.Address(0, 0)) has a formula." }
+    $cells += [pscustomobject]@{ store = $name; cell = $cell.Address(0, 0); old = $cell.Value2; new = $sales[$name] }
+    $used[$name] = $true; $c++
+  }
+  $missing = @($sales.Keys | Where-Object { -not $used.ContainsKey($_) })
+  if ($missing) { throw "Not found in row 3: $($missing -join ', ')" }
+  $sig = ($cells | ForEach-Object { "$($_.cell)=$($_.new)" }) -join ';'
+  $locked = [bool]$ws.ProtectContents
+
+  if ($job.write) {
+    if ($sig -ne $job.expect) { throw 'The sales changed after the preview. Please preview again.' }
+    if ($locked) {
+      $p = $ws.Protection
+      $o = @($ws.ProtectDrawingObjects, $ws.ProtectScenarios, $p.AllowFormattingCells, $p.AllowFormattingColumns,
+        $p.AllowFormattingRows, $p.AllowInsertingColumns, $p.AllowInsertingRows, $p.AllowInsertingHyperlinks,
+        $p.AllowDeletingColumns, $p.AllowDeletingRows, $p.AllowSorting, $p.AllowFiltering, $p.AllowUsingPivotTables)
+      try { $ws.Unprotect([string]$job.password) } catch { throw 'Wrong sheet password.' }
+    }
+    try { foreach ($x in $cells) { $ws.Range($x.cell).Value2 = $x.new } }
+    finally { if ($locked) {
+      $ws.Protect([string]$job.password, $o[0], $true, $o[1], $false, $o[2], $o[3], $o[4], $o[5], $o[6], $o[7],
+        $o[8], $o[9], $o[10], $o[11], $o[12])
+    } }
+    $wb.Save()   # saves to SharePoint; no local file is made
+    $posted = $true
+  }
+  $ok = $true
+  ConvertTo-Json -Compress -Depth 3 @{ locked = $locked; sig = $sig; cells = @($cells) }
+} finally {
+  if ($null -ne $autosave -and -not $own) { try { $wb.AutoSaveOn = $autosave } catch {} }
+  if ($wb -and ($own -or $posted)) {
+    foreach ($try in 1..10) { try { $wb.Close($false); break } catch { Start-Sleep -Seconds 1 } }
+    try {   # quit unless another workbook is on screen (hidden ones such as PERSONAL.XLSB do not count)
+      if (@($xl.Workbooks | Where-Object { $_.Windows.Count -and $_.Windows.Item(1).Visible }).Count -eq 0) { $xl.Quit() }
+    } catch {}
+  } elseif ($opened) { try { $xl.WindowState = -4143 } catch {} }   # failed: show it
+}
+"""
+
+
+# The tracker's own address (Excel: File > Info > Copy path, without "?web=1"). A share link does not open here.
+POST_LINK = ("https://enabledph-my.sharepoint.com/personal/admin_enable_ph/Documents/Enabled/Retail/Reta"
+             "il%20Strategy%20Division%20Files/Strat/Strategy%20%20(Data%20Team)%20-%20%20Proj"
+             "ects/Retail%20Sales%20Analytics/Temp%20File/Retail%20Daily%20Sales%20Summary.xlsx")
+
+
+POST_PS = POST_PS.replace("__OPEN_DESKTOP__", DESKTOP_PS)
+
+
+@ok_circular()
+def post_sales(link, day, expect=None, password=""):
+    """Preview when expect is None. Otherwise writes, but only if the sales still match that preview."""
+    if sys.platform != "win32":
+        raise RuntimeError("Post Sales works on Windows with Excel only.")
+    job = {"path": link, "sheet": f"{day:%B %Y}".upper(), "write": expect is not None,
+           "expect": expect, "password": password, "date": (day - datetime.date(1899, 12, 30)).days}
+    done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", POST_PS], capture_output=True, text=True,
+                          env=dict(os.environ, TRACKER_JOB=json.dumps(job)), timeout=240,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode:
+        raise RuntimeError("Nothing was posted. " + done.stderr.strip()[:300])
+    return json.loads(done.stdout)
+
+
 def capture(path, sheet, keys):
     """[(title, png path)]. The workbook is opened read-only, so the tracker is never changed."""
     ranges = find_ranges(path, sheet)
@@ -1431,7 +1828,7 @@ def open_tracker(ui, parent, path=None, prism=None):
     for column, caption in enumerate(("Sheet", "Report date")):
         ctk.CTkLabel(fields, text=caption, font=("Segoe UI", 11), text_color=ui.MUTED_TEXT, height=18,
                      anchor="w").grid(row=0, column=column, sticky="w", padx=(0, 10))
-    menu = ctk.CTkOptionMenu(fields, values=["Check links or add a file"], width=300)
+    menu = ctk.CTkOptionMenu(fields, values=["Refresh links or add a file"], width=300)
     day = ctk.CTkEntry(fields, width=220)
     yesterday = datetime.date.today() - datetime.timedelta(days=1)
     day.insert(0, f"{yesterday:%B} {yesterday.day}, {yesterday.year}")
@@ -1467,7 +1864,7 @@ def open_tracker(ui, parent, path=None, prism=None):
         ui.log_message(f"Error: Tracker report: {e}")
         if isinstance(e, NotUpdated):
             _warning(ui, win, "Update the executive file first", str(e),
-                     "Update and save the executive file, then click Check links (or add the file) again.")
+                     "Update and save the executive file, then click Refresh Links (or add the file) again.")
 
     def lock(busy, active=None):
         state["busy"] = busy
@@ -1483,29 +1880,37 @@ def open_tracker(ui, parent, path=None, prism=None):
                 walk(child)
 
         walk(win)
-        for button in (go, staff, insight):
+        for button in (go, staff, insight, post):
             working = busy and button is active
             button.configure(state="disabled" if busy and not working else "normal", busy=working)
         progress(busy)
         if not busy:
-            checker.configure(text="Check links", command=check_links)
+            checker.configure(text="Refresh Links", command=check_links)
 
-    def run(work, ok, failed, active=None):
+    def run(work, ok, failed, active=None, name=None):
         """One job at a time: extra clicks are ignored while Excel or a download is still working."""
         if state.get("busy"):
             return
         lock(True, active)
         job = state["job"] = state.get("job", 0) + 1
+        import time
+        started = time.time()
+        if name:
+            state["name"] = name
+            ui.log_message(f"Running: {name}...")
 
-        def then(handler):
+        def then(handler, succeeded):
             def finish(result):
                 if job != state["job"]:     # cancelled: ignore whatever it brings back
                     return
                 lock(False)
+                if name and succeeded:
+                    done = "" if name == "Tracker link check" else "Success: "      # its links can still fail
+                    ui.log_message(f"{done}{name} finished ({time.time() - started:.1f}s).")
                 handler(result)
             return finish
 
-        _background(win, work, then(ok), then(failed))
+        _background(win, work, then(ok, True), then(failed, False))
 
     def fresh():                # yesterday by today's clock, even if the window stayed open overnight
         return datetime.date.today() - datetime.timedelta(days=1)
@@ -1530,7 +1935,8 @@ def open_tracker(ui, parent, path=None, prism=None):
             if then:
                 then()
 
-        run(lambda: (path, _heavy(sheet_list, path)), done, fail)
+        run(lambda: (path, _heavy(sheet_list, path)), done, fail,
+            name=f"Loading tracker '{os.path.basename(path)}'")
 
     def browse():
         if state.get("busy"):
@@ -1541,17 +1947,17 @@ def open_tracker(ui, parent, path=None, prism=None):
 
     def check_links(local=None):
         urls = {"Executive": link.get().strip(), "Employee": staff_link.get().strip()}
-        ui.CONFIG["tracker_link"], ui.CONFIG["employee_link"] = urls["Executive"], urls["Employee"]
-        ui.save_config(ui.CONFIG)
         checker.configure(state="disabled")
         say("Checking both links…")
 
-        def test(url):
+        def test(name, url):
             """(path, sheets, None) when the link gives a readable workbook, else (None, None, why not)."""
             if not url:
                 return None, None, "no link pasted"
+            if not url.lower().startswith("https://"):
+                return None, None, "a link must start with https://"
             try:
-                path = download(url)
+                path = download(url, keep=name == "Executive")
                 return path, _heavy(sheet_list, path), None
             except Exception as e:
                 return None, None, str(e)
@@ -1563,34 +1969,79 @@ def open_tracker(ui, parent, path=None, prism=None):
                 loaded((path, sheets))       # a working executive link is also loaded, ready to report
             lines = []
             for name, (_, _, error) in results.items():
+                url = urls[name]
                 connected(name, not error)
-                if error:
+                if not error:
+                    lines.append(f"{name}: connected.")
+                else:
+                    lines.append(f"{name}: {error}")
                     ui.log_message(f"Error: Tracker report: {name} link: {error}")
             say("\n".join(lines))
+            win.attributes("-topmost", True)      # Excel stays behind the app
+            win.after(300, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+            win.lift()
+            win.focus_force()
 
         def work():
             with ThreadPoolExecutor(2) as both:          # the two downloads run side by side
-                results = dict(zip(urls, both.map(test, urls.values())))
+                results = dict(zip(urls, both.map(test, urls.keys(), urls.values())))
             if local:
                 results = {"Local": (local, _heavy(sheet_list, local), None), **results}
             return results
 
-        run(work, done, fail)
+        run(work, done, fail, name="Tracker link check")
         checker.configure(state="normal", text="Cancel check", command=cancel_check)
 
     def cancel_check():
         state["job"] += 1
         lock(False)
         say("Link check cancelled. You can browse a file or check again.")
+        ui.log_message("Warning: Tracker report link check cancelled.")
 
-    checker = ctk.CTkButton(head, text="Check links", command=check_links, font=("Segoe UI", 10, "bold"),
+    checker = ctk.CTkButton(head, text="Refresh Links", command=check_links, font=("Segoe UI", 10, "bold"),
                             fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR, text_color=ui.WHITE,
                             corner_radius=6, height=22, width=92)
     checker.grid(row=0, column=2, sticky="e")
+
+    def pasted(box):
+        """A pasted link replaces the whole box."""
+        try:
+            text = win.clipboard_get().strip()
+        except tk.TclError:
+            return None
+        if not text.lower().startswith("https://"):
+            return None                       # not a link: paste as usual
+        box.delete(0, "end")
+        box.insert(0, text)
+        return "break"
+
+    def save_links():
+        """Saves changed links, then refreshes both; each box closes once its link connects."""
+        if state.get("busy"):
+            say("Still checking. Click Save links again when it finishes.")
+            return
+        values = {"tracker_link": link.get().strip(), "employee_link": staff_link.get().strip()}
+        if any(v and not v.lower().startswith("https://") for v in values.values()):
+            say("Not saved: a link must start with https://")
+            return
+        address = direct_address(values["tracker_link"])
+        if address and values["tracker_link"] != ui.CONFIG.get("tracker_link"):
+            ui.CONFIG["post_link"] = address
+        ui.CONFIG.update(values)
+        ui.save_config(ui.CONFIG)
+        check_links()
+
+    ctk.CTkButton(head, text="Save links", command=save_links, font=("Segoe UI", 10, "bold"),
+                  fg_color=ui.SURFACE_BG, hover_color=ui.BORDER_COLOR, text_color=ui.WHITE,
+                  corner_radius=6, height=22, width=92).grid(row=0, column=2, sticky="e", padx=(0, 100))
+
+    for entry in (link, staff_link):
+        entry.bind("<<Paste>>", lambda e, box=entry: pasted(box))
+
     tracker_zone = _upload_card(ui, row, "Drop the tracker here", "or click to browse (.xlsx, .xlsm)", browse)
     tracker_zone.pack(fill="x")
 
-    names = ("Executive", "Employee", "Daily Insight")
+    names = ("Executive", "Employee", "Daily Insight", "Post Sales")
     pages = {}
 
     def show_page(name):
@@ -1670,7 +2121,8 @@ def open_tracker(ui, parent, path=None, prism=None):
             go.configure(state="normal")
             fail(e)
 
-        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(capture, path, sheet, keys))[1], done, failed, go)
+        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(capture, path, sheet, keys))[1], done, failed, go,
+            name=f"Executive report from sheet '{sheet.strip()}'")
 
     def employee():
         if state.get("busy"):
@@ -1706,7 +2158,7 @@ def open_tracker(ui, parent, path=None, prism=None):
             staff.configure(state="normal")
             fail(e)
 
-        run(work, done, failed, staff)
+        run(work, done, failed, staff, name="Employee report")
 
     go = primary(executive, "Generate Executive Report", generate)
     note(pages["Employee"], "Makes the staff version from the Employee link above. If that box is empty, "
@@ -1727,7 +2179,8 @@ def open_tracker(ui, parent, path=None, prism=None):
             note = f"Actual sellout is from the “{sheet.strip()}” tracker sheet."
             open_analyzer(ui, file, preset=(*result, note), parent=win)
 
-        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(tracker_sellout, path, sheet))[1], done, fail, insight)
+        run(lambda: (_heavy(check_updated, path, fresh()), _heavy(tracker_sellout, path, sheet))[1], done, fail, insight,
+            name=f"Reading actual sellout from sheet '{sheet.strip()}'")
 
     def upload_prism():
         if state.get("busy"):
@@ -1760,6 +2213,86 @@ def open_tracker(ui, parent, path=None, prism=None):
             prism_zone.change(title=os.path.basename(prefill["path"]), hint="Click or drop a file to replace it")
 
     show_prefill()
+
+    posting = pages["Post Sales"]
+    note(posting, "Copies the Daily Sales column into yesterday’s row of the table starting at column W, "
+                  "in the online tracker. Excel must be signed in to an account that can edit it.")
+
+    def post_failed(e):
+        post.configure(state="normal")
+        if "Wrong sheet password" in str(e):
+            ui.CONFIG.pop("tracker_password", None)
+            ui.save_config(ui.CONFIG)
+        fail(e)
+
+    def confirm_post(url, date, result):
+        post.configure(state="normal")
+        changes = [c for c in result["cells"] if c["old"] != c["new"]]
+        if not changes:
+            say(f"{_day(date)} already matches the Daily Sales. Nothing to post.")
+            ui.log_message(f"{_day(date)} already matches the Daily Sales. Nothing to post.")
+            return
+        say("Check the preview before saving.")
+        out = _window(ui, win, "Post Daily Sales", 620, 560,
+                      f"{_day(date)}: {len(changes)} of {len(result['cells'])} stores will change.")
+        foot = ctk.CTkFrame(out, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=20, pady=12)
+        password = ctk.CTkEntry(out, show="•", placeholder_text="Sheet password")
+        visible = ctk.BooleanVar(master=out, value=False)
+        if result["locked"]:
+            ctk.CTkCheckBox(out, text="Show password", variable=visible, font=("Segoe UI", 11),
+                            command=lambda: password.configure(show="" if visible.get() else "•")).pack(
+                side="bottom", anchor="w", padx=20, pady=(6, 0))
+            password.pack(side="bottom", fill="x", padx=20)
+            password.insert(0, ui.CONFIG.get("tracker_password", ""))
+        box = ctk.CTkTextbox(out, font=("Segoe UI", 12), wrap="none")
+        box.pack(fill="both", expand=True, padx=20, pady=8)
+        box.insert("1.0", "\n".join(
+            f"{c['cell']}   {c['store']}:   {'blank' if c['old'] is None else c['old']}  →  {_num(c['new'])}"
+            for c in changes))
+        box.configure(state="disabled")
+
+        def close():
+            out.grab_release()
+            go_back(out, win)
+
+        def save():
+            secret = password.get()
+            if result["locked"] and not secret:
+                ui.show_toast("Enter the sheet password", "warning")
+                return
+            close()
+
+            def saved(_):
+                post.configure(state="normal")
+                if secret:
+                    ui.CONFIG["tracker_password"] = secret
+                    ui.save_config(ui.CONFIG)
+                say(f"Posted {_day(date)} sales and saved. Let OneDrive finish syncing.")
+
+            say("Saving to the tracker…")
+            run(lambda: _heavy(post_sales, url, date, result["sig"], secret), saved, post_failed, post,
+                name=f"Posting {_day(date)} sales to the tracker")
+
+        _button(ui, foot, "Save to tracker", save).pack(side="right")
+        _secondary(ui, foot, "Cancel", close).pack(side="right", padx=8)
+        out.protocol("WM_DELETE_WINDOW", close)
+        out.bind("<Return>", lambda e: save())
+        out.bind("<KP_Enter>", lambda e: save())
+        out.bind("<Escape>", lambda e: close())
+        _dark(ui, out)
+        out.grab_set()
+        out.after(250, lambda: out.winfo_exists() and (password if result["locked"] else out).focus_force())
+
+    def start_post():
+        if state.get("busy"):
+            return
+        url, date = ui.CONFIG.get("post_link", POST_LINK), fresh()
+        say("Opening the tracker in Excel…")
+        run(lambda: _heavy(post_sales, url, date), lambda r: confirm_post(url, date, r), post_failed, post,
+            name=f"Checking {_day(date)} sales before posting")
+
+    post = primary(posting, "Post Yesterday’s Sales", start_post)
 
     def take_drop(tracker, sales):
         """Same as Browse file and Choose PRISM file, for whichever of the two was dropped."""
