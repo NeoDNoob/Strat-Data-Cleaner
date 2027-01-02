@@ -43,7 +43,7 @@ jobs:
       if: runner.os == 'macOS'
       run: |
         APP="dist/Strat Data Cleaner.app"
-        plutil -insert NSAppleEventsUsageDescription -string "Used to take report pictures in Microsoft Excel." "$APP/Contents/Info.plist"
+        plutil -insert NSAppleEventsUsageDescription -string "Used to take report pictures and post sales in Microsoft Excel." "$APP/Contents/Info.plist"
         codesign --force --deep --sign - "$APP"
 
     # ---- Files that get attached to the GitHub Release (names must stay exactly like this: the app finds them by name)
@@ -121,3 +121,10 @@ jobs:
           --target "${{ github.sha }}" \
           --title "$VERSION" \
           --notes "Automated build of $VERSION: $SUBJECT"
+
+    # Wakes up running copies of the app (same topic as UPDATE_SIGNAL_URL in src/app.py). They then ask GitHub
+    # what is new. A failed signal does not fail the release: the app also checks on its own.
+    - name: Tell running apps about the release
+      if: steps.exists.outputs.exists == 'false'
+      continue-on-error: true
+      run: curl -fsS --retry 3 --max-time 30 -d "new release" https://ntfy.sh/strat-data-cleaner-releases-7f3k9q2m
