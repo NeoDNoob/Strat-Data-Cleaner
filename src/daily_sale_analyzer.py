@@ -1663,11 +1663,146 @@ POST_LINK = ("https://enabledph-my.sharepoint.com/personal/admin_enable_ph/Docum
 POST_PS = POST_PS.replace("__OPEN_DESKTOP__", DESKTOP_PS)
 
 
+# Mac: the preview is read from a copy saved by Excel; this script only writes the cells that preview listed
+MAC_POST_SCRIPT = """
+on run argv
+    set {link, bookName, sheetName, secret, isLocked} to {item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv}
+    tell application "Microsoft Excel"
+        if exists workbook bookName then error "Close " & bookName & " in Excel first, then try again. Nothing was posted."
+    end tell
+    do shell script "open " & quoted form of ("ms-excel:ofe|u|" & link)
+    repeat 90 times
+        delay 1
+        tell application "Microsoft Excel"
+            if exists workbook bookName then exit repeat
+        end tell
+    end repeat
+    delay 3
+    tell application "Microsoft Excel"
+        if not (exists workbook bookName) then error "The tracker did not open. Nothing was posted."
+        set wb to workbook bookName
+        if read only of wb then error "Excel opened the tracker read-only. Nothing was posted."
+        set ws to worksheet sheetName of wb
+        if isLocked is "1" then
+            try
+                unprotect ws password secret
+            end try
+            if protect contents of ws then error "Wrong sheet password. Nothing was posted."
+        end if
+        set problem to ""
+        try
+            repeat with i from 6 to (count of argv) by 2
+                set value of range (item i of argv) of ws to ((item (i + 1) of argv) as number)
+            end repeat
+        on error errText
+            set problem to errText
+        end try
+        if isLocked is "1" then
+            try
+                protect worksheet ws password secret
+            end try
+            if not (protect contents of ws) then error "THE SHEET IS STILL UNPROTECTED. Protect it again in Excel now."
+        end if
+        if problem is not "" then error "Writing failed, so check yesterday's row in the tracker: " & problem
+        save wb
+        close wb saving no
+    end tell
+end run
+"""
+
+
+def read_post(path, day):
+    """The same checks and preview as the Windows script, read from a saved copy of the tracker."""
+    import openpyxl
+    book = openpyxl.load_workbook(path, data_only=True)
+    month = f"{day:%B %Y}".upper()
+    ws = next((w for w in book.worksheets if w.title.strip().upper() == month), None)
+    if ws is None:
+        raise ValueError(f"There is no {month} sheet.")
+    formulas = openpyxl.load_workbook(path)[ws.title]
+
+    def text(r, c):
+        return " ".join(str(ws.cell(r, c).value or "").split())
+
+    head, sales_col = next(((r, c) for r in range(1, 31) for c in range(1, 21)
+                            if text(r, c).upper() == "DAILY SALES"), (None, None))
+    if head is None:
+        raise ValueError("The Daily Sales header was not found.")
+    sales = {}
+    for r in range(head + 1, head + 101):
+        if "GRAND TOTAL" in text(r, 3).upper():
+            break
+        name = text(r, 4).upper()
+        if not name or "TOTAL" in name:
+            continue
+        value = ws.cell(r, sales_col).value
+        if isinstance(value, str) and value.strip() and not value.strip().strip("-.\u2013\u2014"):
+            value = 0       # "-" or "." typed for no sellout
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Daily Sales for {name} is blank or an error.")
+        sales[name] = float(value)
+
+    if text(2, 23).upper() != "DATE":
+        raise ValueError("Cell W2 is not Date. The layout has changed.")
+    row = next((r for r in range(4, 35) if isinstance(v := ws.cell(r, 23).value, datetime.datetime)
+                and v.date() == day), None)
+    if row is None:
+        raise ValueError("Yesterday was not found in W4:W34.")
+
+    cells, used, col = [], set(), 24
+    while text(3, col):
+        name = text(3, col).upper()
+        if name not in sales:
+            raise ValueError(f"{name} is in row 3 but not in the store list.")
+        address = ws.cell(row, col).coordinate
+        if str(formulas[address].value).startswith("="):
+            raise ValueError(f"{address} has a formula.")
+        cells.append({"store": text(3, col), "cell": address, "old": ws.cell(row, col).value, "new": sales[name]})
+        used.add(name)
+        col += 1
+    missing = [n for n in sales if n not in used]
+    if missing:
+        raise ValueError(f"Not found in row 3: {', '.join(missing)}")
+    return {"locked": bool(ws.protection.sheet), "sheet": ws.title, "protection": ws.protection,
+            "sig": ";".join(f"{c['cell']}={c['new']!r}" for c in cells), "cells": cells}
+
+
+def post_sales_mac(link, day, expect=None, password=""):
+    result = read_post(copy_with_excel(link), day)
+    guard = result.pop("protection")
+    if result["locked"]:
+        # Mac Excel puts back only the default protection, so anything customised must not be unprotected
+        allowed = ("formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "insertHyperlinks",
+                   "deleteColumns", "deleteRows", "sort", "autoFilter", "pivotTables")
+        custom = [n for n in allowed if not getattr(guard, n)]
+        custom += [n for n in ("objects", "scenarios") if not getattr(guard, n)]
+        custom += [n for n in ("selectLockedCells", "selectUnlockedCells") if getattr(guard, n)]
+        if custom:
+            raise RuntimeError("Nothing was posted. The sheet has custom protection settings that a Mac cannot "
+                               f"put back ({', '.join(custom)}). Please post from Windows.")
+    if expect is None:
+        return result
+    if result["sig"] != expect:
+        raise RuntimeError("Nothing was posted. The sales changed after the preview. Please preview again.")
+    url = link.replace(" ", "%20")
+    args = [url, urllib.parse.unquote(url.rsplit("/", 1)[-1]), result["sheet"], password,
+            "1" if result["locked"] else "0"]
+    for c in result["cells"]:
+        args += [c["cell"], repr(c["new"])]
+    done = subprocess.run(["osascript", "-"] + args, input=MAC_POST_SCRIPT, capture_output=True, text=True,
+                          timeout=240)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip()[-300:])
+    return result
+
+
 @ok_circular()
 def post_sales(link, day, expect=None, password=""):
     """Preview when expect is None. Otherwise writes, but only if the sales still match that preview."""
+    if sys.platform == "darwin":
+        return post_sales_mac(link, day, expect, password)
     if sys.platform != "win32":
-        raise RuntimeError("Post Sales works on Windows with Excel only.")
+        raise RuntimeError("Post Sales needs desktop Excel on Windows or Mac.")
     job = {"path": link, "sheet": f"{day:%B %Y}".upper(), "write": expect is not None,
            "expect": expect, "password": password, "date": (day - datetime.date(1899, 12, 30)).days}
     done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", POST_PS], capture_output=True, text=True,

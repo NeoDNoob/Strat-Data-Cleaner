@@ -155,7 +155,7 @@ LOG_MIN_HEIGHT_COMPACT = 84
 LOG_ROW_MIN = 70              # the log row never collapses below this in single-column mode
 SCREEN_RESERVE_PX = 100       # taskbar + window title bar, in real pixels (fallback when the monitor is unknown)
 TITLEBAR_RESERVE_PX = 56      # title bar + borders, in real pixels (the monitor work area already excludes the taskbar)
-APP_VERSION = "v3.23.51"
+APP_VERSION = "v3.23.52"
 CURRENT_YEAR = datetime.datetime.now().year
 BASE_TITLE = "Strat Data Cleaner"
 CONFIG_PATH = Path.home() / ".strat_data_cleaner.json"
@@ -1613,6 +1613,9 @@ def save_config(cfg):
 UPDATE_REPO = "NeoDNoob/Strat-Data-Cleaner"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"   # ignores drafts and pre-releases
 UPDATE_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+# .github/workflows/notify-release.yml posts here on each release. A message only makes the app ask GitHub, so a
+# stranger posting to it cannot choose what gets installed.
+UPDATE_SIGNAL_URL = "https://ntfy.sh/strat-data-cleaner-releases-7f3k9q2m/json"
 UPDATE_CACHE_HOURS = 4        # GitHub allows 60 anonymous calls/hour per IP, so the answer is cached
 UPDATE_TIMEOUT_S = 6
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
@@ -1786,6 +1789,28 @@ def check_for_update(force=False):
     except Exception as exc:
         update_trace(f"update check error: {type(exc).__name__}: {exc}")
         return {"status": "error", "reason": _explain_net_error(exc)}
+
+
+def listen_for_releases(signal):
+    """Background thread: holds one connection open and sets `signal` when a release is announced."""
+    wait, lost_at = 5, None
+    while True:
+        try:
+            req = urllib.request.Request(UPDATE_SIGNAL_URL, headers=_UA)
+            # the service sends a keepalive about every 45 s, so two minutes of silence means a dead link
+            with urllib.request.urlopen(req, timeout=120, context=_ssl_context()) as stream:
+                if lost_at and time.time() - lost_at > 60:
+                    signal.set()                  # a release may have been announced while disconnected
+                wait, lost_at = 5, None
+                for line in stream:
+                    if json.loads(line).get("event") == "message":
+                        signal.set()
+        except Exception as exc:
+            if lost_at is None:                   # one log line per outage, not one per retry
+                update_trace(f"release listener disconnected: {type(exc).__name__}: {exc}")
+        lost_at = lost_at or time.time()
+        time.sleep(wait)
+        wait = min(wait * 2, 300)
 
 
 def _download_with_curl(url, dest, total, progress_cb=None):
@@ -5993,7 +6018,7 @@ if __name__ == "__main__":
             save_config(cfg)
         latest_txt = _latest_txt(info)
         if result["status"] == "newer":
-            if info == _update["info"]:           # already announced: don't log it again every 5 minutes
+            if info == _update["info"]:           # already announced: don't log it again
                 _auto_update()
                 return
             _update["info"] = info
@@ -6037,11 +6062,22 @@ if __name__ == "__main__":
             return
         on_update_click(auto=True)
 
-    def _check_periodically():            # for apps that are left open all day
-        start_update_check()
-        app.after(300_000, _check_periodically)     # every 5 minutes
+    release_signal = threading.Event()
 
-    app.after(300_000, _check_periodically)
+    def _watch_for_release():
+        if release_signal.is_set() and not _update["busy"] and not _update["updating"]:
+            release_signal.clear()
+            # a short, uneven wait: GitHub needs a moment, and an office should not ask all at once
+            app.after(15_000 + int.from_bytes(os.urandom(2), "big") % 45_000, start_update_check)
+        app.after(1000, _watch_for_release)       # only reads a flag, nothing goes over the network
+
+    def _check_fallback():       # in case the signal is blocked on this network or the release file came late
+        start_update_check()
+        app.after(6 * 3600_000, _check_fallback)
+
+    threading.Thread(target=listen_for_releases, args=(release_signal,), daemon=True).start()
+    app.after(1000, _watch_for_release)
+    app.after(6 * 3600_000, _check_fallback)
 
     def start_update_check(event=None, manual=False):
         if _update["busy"] or _update["updating"]:
