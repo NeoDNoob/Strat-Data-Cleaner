@@ -1078,7 +1078,12 @@ MAC_COPY_SCRIPT = """
 on run argv
     set {link, bookName, copyPath} to {item 1 of argv, item 2 of argv, item 3 of argv}
     tell application "Microsoft Excel"
-        if exists workbook bookName then error "Close " & bookName & " in Excel first, then check again."
+        if exists workbook bookName then
+            -- already open (often left over from an earlier try): reopen it, unless closing would lose edits
+            if not (saved of workbook bookName) then error bookName & " has unsaved changes in Excel. Save or close it, then try again."
+            close workbook bookName saving no
+            delay 2
+        end if
     end tell
     do shell script "open " & quoted form of ("ms-excel:ofe|u|" & link)
     set found to false
@@ -1668,7 +1673,12 @@ MAC_POST_SCRIPT = """
 on run argv
     set {link, bookName, sheetName, secret, isLocked} to {item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv}
     tell application "Microsoft Excel"
-        if exists workbook bookName then error "Close " & bookName & " in Excel first, then try again. Nothing was posted."
+        if exists workbook bookName then
+            -- already open (often left over from an earlier try): reopen it, unless closing would lose edits
+            if not (saved of workbook bookName) then error bookName & " has unsaved changes in Excel. Save or close it, then try again."
+            close workbook bookName saving no
+            delay 2
+        end if
     end tell
     do shell script "open " & quoted form of ("ms-excel:ofe|u|" & link)
     repeat 90 times
