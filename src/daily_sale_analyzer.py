@@ -1078,7 +1078,7 @@ MAC_COPY_SCRIPT = """
 on run argv
     set {link, bookName, copyPath} to {item 1 of argv, item 2 of argv, item 3 of argv}
     tell application "Microsoft Excel"
-        if exists workbook bookName then
+        if my isOpen(bookName) then
             -- already open (often left over from an earlier try): reopen it, unless closing would lose edits
             if not (saved of workbook bookName) then error bookName & " has unsaved changes in Excel. Save or close it, then try again."
             close workbook bookName saving no
@@ -1090,7 +1090,7 @@ on run argv
     repeat 90 times
         delay 1
         tell application "Microsoft Excel"
-            if exists workbook bookName then set found to true
+            if my isOpen(bookName) then set found to true
         end tell
         if found then exit repeat
     end repeat
@@ -1106,6 +1106,15 @@ on run argv
         close workbook copyName saving no
     end tell
 end run
+
+-- Excel for Mac can reject "exists workbook", so look through the names of the open workbooks instead
+on isOpen(bookName)
+    try
+        tell application "Microsoft Excel" to set openNames to name of every workbook
+        return openNames contains bookName
+    end try
+    return false
+end isOpen
 """
 _excel_lock = threading.Lock()
 
@@ -1468,10 +1477,10 @@ on run argv
         open workbook workbook file name bookPath read only true
         -- opening can take a while (large file, or a Grant File Access prompt)
         repeat 60 times
-            if exists workbook bookName then exit repeat
+            if my isOpen(bookName) then exit repeat
             delay 1
         end repeat
-        if not (exists workbook bookName) then error "Excel did not open " & bookName & ". Allow file access if Excel asks."
+        if not (my isOpen(bookName)) then error "Excel did not open " & bookName & ". Allow file access if Excel asks."
         set wb to workbook bookName
         try
             set stepName to "finding the sheet " & sheetName
@@ -1504,6 +1513,15 @@ on run argv
         end try
     end tell
 end run
+
+-- Excel for Mac can reject "exists workbook", so look through the names of the open workbooks instead
+on isOpen(bookName)
+    try
+        tell application "Microsoft Excel" to set openNames to name of every workbook
+        return openNames contains bookName
+    end try
+    return false
+end isOpen
 
 on savePicture(target)
     try
@@ -1673,7 +1691,7 @@ MAC_POST_SCRIPT = """
 on run argv
     set {link, bookName, sheetName, secret, isLocked} to {item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv}
     tell application "Microsoft Excel"
-        if exists workbook bookName then
+        if my isOpen(bookName) then
             -- already open (often left over from an earlier try): reopen it, unless closing would lose edits
             if not (saved of workbook bookName) then error bookName & " has unsaved changes in Excel. Save or close it, then try again."
             close workbook bookName saving no
@@ -1684,12 +1702,12 @@ on run argv
     repeat 90 times
         delay 1
         tell application "Microsoft Excel"
-            if exists workbook bookName then exit repeat
+            if my isOpen(bookName) then exit repeat
         end tell
     end repeat
     delay 3
     tell application "Microsoft Excel"
-        if not (exists workbook bookName) then error "The tracker did not open. Nothing was posted."
+        if not (my isOpen(bookName)) then error "The tracker did not open. Nothing was posted."
         set wb to workbook bookName
         if read only of wb then error "Excel opened the tracker read-only. Nothing was posted."
         set ws to worksheet sheetName of wb
@@ -1718,6 +1736,15 @@ on run argv
         close wb saving no
     end tell
 end run
+
+-- Excel for Mac can reject "exists workbook", so look through the names of the open workbooks instead
+on isOpen(bookName)
+    try
+        tell application "Microsoft Excel" to set openNames to name of every workbook
+        return openNames contains bookName
+    end try
+    return false
+end isOpen
 """
 
 
